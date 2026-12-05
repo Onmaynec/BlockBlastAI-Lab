@@ -29,12 +29,12 @@ class CliTests(unittest.TestCase):
             from unittest.mock import Mock
             runner = Mock(side_effect=outputs * 2)
             gateway_mock.return_value = AdbGateway(settings, runner)
-            for command in (["vision", "inspect"], ["capture"]):
+            for command in (["vision", "inspect", "--raw"], ["capture"]):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(main(["--data-dir", temp, "--json", *command]), 0)
                 report = json.loads(out.getvalue())
-                self.assertEqual(report["recognition"], "not_implemented")
+                self.assertEqual(report["recognition"], "not_requested")
                 if command[0] == "capture":
                     self.assertEqual(Path(report["path"]).read_bytes(), png_fixture())
                 else:

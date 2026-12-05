@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import time
 
 from . import __version__
 from .core.capture_store import save_capture
@@ -47,10 +48,24 @@ def build_parser() -> argparse.ArgumentParser:
     capture = commands.add_parser("capture", help="Получить и сохранить PNG-кадр экрана.")
     capture.add_argument("--serial", help="Идентификатор устройства.")
     capture.add_argument("--output", type=Path, help="Путь нового PNG-файла (не перезаписывается).")
-    vision = commands.add_parser("vision", help="Диагностика входных кадров.")
+    vision = commands.add_parser("vision", help="Распознавание и наблюдение за Fruit Merge.")
     vision_commands = vision.add_subparsers(dest="vision_command", required=True)
-    inspect = vision_commands.add_parser("inspect", help="Проверить формат и размеры кадра без сохранения изображения.")
+    inspect = vision_commands.add_parser("inspect", help="Распознать игровой экран с подключённого телефона.")
     inspect.add_argument("--serial", help="Идентификатор устройства.")
+    inspect.add_argument("--raw", action="store_true", help="Только проверка PNG, без распознавания.")
+    analyze = vision_commands.add_parser("analyze", help="Распознать сохранённое изображение без ADB.")
+    analyze.add_argument("--image", type=Path, required=True, help="PNG, JPEG или WebP.")
+    watch = vision_commands.add_parser("watch", help="Наблюдать несколько кадров без ввода.")
+    watch.add_argument("--serial", help="Идентификатор устройства.")
+    watch.add_argument("--frames", type=int, default=5, help="Количество кадров (2–30).")
+    watch.add_argument("--interval", type=float, default=.6, help="Пауза между кадрами в секундах (0.2–10).")
+    for command in (inspect, analyze, watch):
+        command.add_argument("--model", type=Path, help="Локальные JSON-веса классификатора.")
+    for command in (inspect, analyze):
+        command.add_argument("--overlay", type=Path, help="Новый PNG с визуализацией распознавания.")
+    train = vision_commands.add_parser("train", help="Обучить классификатор на локальной разметке.")
+    train.add_argument("--manifest", type=Path, required=True, help="JSON-манифест размеченных кадров.")
+    train.add_argument("--output-model", type=Path, required=True, help="Новый JSON-файл весов.")
     geometry = commands.add_parser("geometry", help="Проверка преобразования координат без ввода.")
     geometry.add_argument("--frame", nargs=2, type=int, required=True, metavar=("W", "H"), help="Размер кадра в пикселях.")
     geometry.add_argument("--roi", nargs=4, type=int, required=True, metavar=("X", "Y", "W", "H"), help="Область интереса в пикселях.")
@@ -65,16 +80,80 @@ def dispatch(args: argparse.Namespace, settings, gateway: AdbGateway) -> dict:
         if args.device_command == "list":
             return {"devices": [device.to_dict() for device in gateway.devices()]}
         return {"device": gateway.connect(args.serial).to_dict(), "status": "connected"}
-    if args.command in ("capture", "vision"):
+    if args.command == "capture":
         observation, data = gateway.capture(args.serial)
-        result = {"observation": observation.to_dict(), "recognition": "not_implemented"}
-        if args.command == "capture":
-            result["path"] = str(save_capture(settings.data_dir, observation, data, args.output))
-        return result
+        return {"observation": observation.to_dict(), "recognition": "not_requested", "path": str(save_capture(settings.data_dir, observation, data, args.output)), "input_sent": False}
+    if args.command == "vision":
+        return dispatch_vision(args, gateway)
     if args.command == "geometry":
         x, y = Region(*args.roi).to_pixel(*args.point, FrameGeometry(*args.frame))
         return {"pixel": {"x": x, "y": y}, "input_sent": False}
     raise AssertionError("Неизвестная команда")
+
+
+def dispatch_vision(args, gateway):
+    from .vision import detector
+    from .vision.classifier import TinyMLP
+    from .vision.tracker import Tracker
+    if args.vision_command == "train":
+        from .vision.training import train_manifest
+        return train_manifest(args.manifest, args.output_model)
+    if args.vision_command == "inspect" and args.raw:
+        if args.model or args.overlay:
+            raise ValueError("--raw несовместим с --model и --overlay.")
+        observation, _ = gateway.capture(args.serial)
+        return {"observation": observation.to_dict(), "recognition": "not_requested", "input_sent": False}
+    model = TinyMLP.load(args.model) if args.model else None
+    if args.vision_command == "watch":
+        if not 2 <= args.frames <= 30 or not .2 <= args.interval <= 10:
+            raise ValueError("Нужно 2–30 кадров и интервал от 0.2 до 10 секунд.")
+        serial = gateway.connect(args.serial).serial
+        tracker = Tracker()
+        frames = []
+        for i in range(args.frames):
+            if i:
+                time.sleep(args.interval)
+            obs, data = gateway.capture(serial)
+            timestamp = time.monotonic()
+            state = tracker.update(detector.analyze(detector.decode_image(data), model), timestamp)
+            frames.append({"observation": obs.to_dict(), "game_state": state.to_dict()})
+        return {"frames": frames, "recognition": "candidate", "input_sent": False}
+    result = {"recognition": "candidate", "input_sent": False}
+    if args.vision_command == "analyze":
+        image = detector.load_image(args.image)
+        result["image"] = str(args.image)
+    else:
+        observation, data = gateway.capture(args.serial)
+        result["observation"] = observation.to_dict()
+        image = detector.decode_image(data)
+    state = detector.analyze(image, model)
+    result["game_state"] = state.to_dict()
+    if args.overlay:
+        if args.overlay.suffix.lower() != ".png":
+            raise ValueError("Визуализация должна иметь расширение .png.")
+        ok, data = detector.cv2.imencode(".png", detector.overlay(image, state))
+        if not ok:
+            raise ValueError("Не удалось создать PNG.")
+        args.overlay.parent.mkdir(parents=True, exist_ok=True)
+        with args.overlay.open("xb") as file:
+            file.write(data.tobytes())
+        result["overlay"] = str(args.overlay)
+    return result
+
+
+def render_state(state):
+    def level(f):
+        return str(f["level"]) if f and f["level"] is not None else "?"
+    screen = "Fruit Merge (кандидат)" if state["screen"] == "fruit_merge_candidate" else "Неизвестный"
+    stable = {None: "ещё не проверена", True: "подтверждена по 3 кадрам", False: "не подтверждена"}[state["stable"]]
+    return [
+        f"Экран: {screen}; {state['width']} × {state['height']}",
+        f"Счёт: {state['score'] if state['score'] is not None else '?'}; рекорд: {state['record'] if state['record'] is not None else '?'}",
+        f"Фрукты на поле: {len(state['fruits'])}; уровни: " + ", ".join(level(f) for f in state["fruits"]),
+        f"Текущий: {level(state['current'])}; очередь: " + ", ".join(level(f) for f in state["next_queue"]),
+        f"Оценка уверенности: {state['confidence']:.2f}; стабильность: {stable}",
+        *(f"Предупреждение: {w}" for w in state["warnings"]),
+    ]
 
 
 def render_human(command: str, result: dict) -> str:
@@ -99,9 +178,18 @@ def render_human(command: str, result: dict) -> str:
         return "\n".join(f"{device['serial']}\t{device['state']}\t{device['attributes'].get('model', '')}" for device in result["devices"]) or "Устройства ADB не найдены."
     if "device" in result:
         return f"Устройство {result['device']['serial']} доступно. Настройки не изменены."
+    if "frames" in result:
+        return "\n".join(line for i, frame in enumerate(result["frames"], 1) for line in [f"Кадр {i}", *render_state(frame["game_state"])]) + "\nВвод не отправлен."
+    if "game_state" in result:
+        lines = render_state(result["game_state"])
+        if "overlay" in result:
+            lines.append(f"Визуализация: {result['overlay']}")
+        return "\n".join(lines + ["Ввод не отправлен."])
+    if "model" in result:
+        return f"Модель: {result['model']}\nОбучающих образцов: {result['train_samples']}; проверочных: {result['validation_samples']}\nТочность классификации проверочных образцов: {result['validation_accuracy']:.1%}\nВвод не отправлен."
     if "observation" in result:
         obs = result["observation"]
-        lines = [f"Кадр {obs['observation_id']}", f"Устройство: {obs['serial']}", f"Размер: {obs['geometry']['width']} × {obs['geometry']['height']}", f"PNG: {obs['capture_bytes']} байт", f"SHA-256: {obs['sha256']}", "Распознавание игры ещё не реализовано; действия не отправляются."]
+        lines = [f"Кадр {obs['observation_id']}", f"Устройство: {obs['serial']}", f"Размер: {obs['geometry']['width']} × {obs['geometry']['height']}", f"PNG: {obs['capture_bytes']} байт", f"SHA-256: {obs['sha256']}", "Распознавание не запрошено; действия не отправляются."]
         if "path" in result:
             lines.append(f"Сохранён: {result['path']}")
         return "\n".join(lines)

@@ -19,3 +19,11 @@ data/
 ci-data/
 /captures/
 /frame.png
+
+/platform-tools/
+/vision-data/
+/local-vision/
+/frame*.png
+/vision-overlay*.png
+/fruit-merge*.webp
+/fruit-merge*.png

@@ -1,4 +1,4 @@
-"""ADB gateway v0.1: только обнаружение, проверка и наблюдение."""
+"""ADB gateway: только обнаружение, проверка и наблюдение."""
 from dataclasses import asdict, dataclass
 import hashlib
 import re
@@ -52,7 +52,7 @@ def parse_devices(output: str) -> list[Device]:
 def select_device(devices: list[Device], serial: str | None = None) -> Device:
     if serial is None:
         if not devices:
-            raise DeviceError("Устройства ADB не найдены. Запустите эмулятор и включите ADB.")
+            raise DeviceError("Устройства ADB не найдены. Подключите телефон по USB, включите отладку по USB и подтвердите доступ.")
         if len(devices) != 1:
             raise DeviceError("Подключено несколько устройств. Укажите --serial явно.")
         device = devices[0]
