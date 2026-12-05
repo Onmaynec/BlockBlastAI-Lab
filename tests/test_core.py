@@ -73,3 +73,19 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(event["schema_version"], 1)
             self.assertTrue(event["details"]["ok"])
             self.assertEqual(event["message"], "Проверка")
+
+
+class DoctorTests(unittest.TestCase):
+    def test_timeout_and_override(self):
+        import subprocess
+        from unittest.mock import patch,Mock
+        from blockblast_ai_lab.diagnostics.doctor import probe_torch,doctor
+        with patch("blockblast_ai_lab.diagnostics.doctor.subprocess.run",side_effect=subprocess.TimeoutExpired("python",120)):
+            self.assertEqual(probe_torch(120),{"status":"timeout","cpu":False,"cuda":False,"timeout_s":120})
+        with tempfile.TemporaryDirectory() as temp:
+            settings=load_settings(data_override=Path(temp))
+            self.assertEqual(settings.probe_timeout_s,120)
+            gateway=Mock();gateway.version.return_value="ADB";gateway.devices.return_value=[]
+            with patch("blockblast_ai_lab.diagnostics.doctor.probe_torch",return_value={"status":"cuda_ready","cpu":True,"cuda":True}) as probe:
+                self.assertEqual(doctor(settings,gateway,ml_timeout=300)["compute"],"cuda")
+                probe.assert_called_once_with(300)

@@ -170,3 +170,136 @@ class LearningTests(unittest.TestCase):
             self.assertTrue((root/"run"/"generation-00000004.pt").exists())
             gateway.return_value.capture.assert_not_called()
             gateway.return_value.connect.assert_not_called()
+
+
+@unittest.skipUnless(HAS_TORCH,"PyTorch не установлен.")
+class LearningLabTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def test_lossless_archive_and_legacy_resume(self):
+        from blockblast_ai_lab.learning.storage import compact
+        t=Trainer(TrainConfig(turns=12,rollout_steps=8,batch_size=4,epochs=1),ModelConfig(),torch.device("cpu"))
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            # Эмулируем checkpoint v0.4.0 без нового поля curriculum.
+            old=t.state();old.pop("curriculum")
+            with run_lock(root),patch.object(t,"state",return_value=old):
+                m1=save_generation(root,t,None)
+            m1_bytes=(root/m1["checkpoint"]).read_bytes()
+            t.ppo()
+            with run_lock(root):
+                m2=save_generation(root,t,None,1)
+                result=compact(root,1)
+            self.assertEqual(result["archived"],1)
+            self.assertGreater(result["saved_bytes"],0)
+            self.assertFalse((root/m1["checkpoint"]).exists())
+            import gzip
+            archive=root/(m1["checkpoint"]+".gz")
+            self.assertEqual(gzip.decompress(archive.read_bytes()),m1_bytes)
+            self.assertEqual(load_manifest(root,1),m1)
+            restored=Trainer.restore(load_checkpoint(root,1)[1],torch.device("cpu"))
+            self.assertFalse(restored.curriculum)
+            self.assertEqual(restored.steps,0)
+            self.assertEqual(load_manifest(root),m2)
+            with run_lock(root):self.assertEqual(compact(root,1)["archived"],0)
+            archive.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError,"целостность checkpoint"):load_checkpoint(root,1)
+            self.assertEqual(load_manifest(root),m2)
+
+    def test_archive_bad_copy_preserves_original(self):
+        from blockblast_ai_lab.learning.storage import compact
+        t=Trainer(TrainConfig(turns=12,rollout_steps=8,batch_size=4,epochs=1),ModelConfig(),torch.device("cpu"))
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            with run_lock(root):
+                m=save_generation(root,t,None)
+                save_generation(root,t,None,1)
+                (root/(m["checkpoint"]+".gz")).write_bytes(b"bad")
+                with self.assertRaisesRegex(ValueError,"[Аа]рхив"):compact(root,1)
+            self.assertEqual(load_manifest(root,1),m)
+            self.assertTrue((root/m["checkpoint"]).exists())
+
+    def test_curriculum_switch_only_at_boundary(self):
+        t=Trainer(TrainConfig(turns=3,rollout_steps=8,batch_size=4,epochs=1),ModelConfig(),torch.device("cpu"))
+        t.curriculum=True
+        records,_,_=t.rollout()
+        self.assertEqual(tuple(records[0]["arena_config"]["spawn_levels"]),(1,2,3,4,5,6))
+        self.assertEqual(tuple(records[3]["arena_config"]["spawn_levels"]),(1,2,3,4))
+        restored=Trainer.restore(t.state(),torch.device("cpu"))
+        self.assertTrue(restored.curriculum)
+        self.assertEqual(canonical(t.env.snapshot()),canonical(restored.env.snapshot()))
+        restored.episode_index=10
+        self.assertEqual(restored.next_arena_config().spawn_levels,(1,2,3,4,5))
+        restored.episode_index=30
+        self.assertEqual(restored.next_arena_config().spawn_levels,(1,2,3,4,5,6))
+
+    def test_loop_history_limits_and_fixed_validation(self):
+        with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.cli.AdbGateway") as gateway:
+            root=Path(temp)
+            def invoke(args,expect=0):
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out),contextlib.redirect_stderr(io.StringIO()):
+                    code=main(["--data-dir",temp,"--json","learn",*args,"--run-dir",str(root/"run")])
+                self.assertEqual(code,expect)
+                return json.loads(out.getvalue()) if code==0 else None
+            initial=invoke(["train","--device","cpu","--threads","1","--updates","0","--bc-steps","0","--turns","12","--rollout-steps","8","--batch-size","4","--epochs","1"])
+            self.assertEqual(initial["manifest"]["generation"],1)
+            common=["loop","--device","cpu","--threads","1","--updates","2","--eval-every","1","--keep-raw","1","--min-free-mib","0"]
+            result=invoke(common+["--eval-episodes","1","--eval-turns","6","--curriculum"])
+            self.assertEqual(result["updates_completed"],2)
+            self.assertEqual(result["latest_generation"],3)
+            self.assertIsNotNone(result["best"])
+            self.assertEqual(len([r for r in result["rows"] if r["validation_score"] is not None]),3)
+            self.assertEqual(result["archived"],2)
+            self.assertEqual(invoke(["history","--limit","1"])["rows"][0]["generation"],3)
+            invoke(common+["--eval-episodes","2"],2)
+            stopped=invoke(common+["--max-storage-mib","1"])
+            self.assertEqual(stopped["stop_reason"],"storage_limit")
+            self.assertEqual(stopped["updates_completed"],0)
+            self.assertEqual(stopped["latest_generation"],3)
+            resumed=invoke(common+["--no-curriculum"])
+            self.assertEqual(resumed["latest_generation"],5)
+            self.assertEqual(load_checkpoint(root/"run")[1]["curriculum"],False)
+            self.assertEqual(resumed["protocol"],result["protocol"])
+            gateway.return_value.capture.assert_not_called()
+            gateway.return_value.connect.assert_not_called()
+
+    def test_invalid_eval_does_not_pin_protocol(self):
+        from blockblast_ai_lab.learning.lab import protocol
+        from types import SimpleNamespace
+        t=Trainer(TrainConfig(),ModelConfig(),torch.device("cpu"))
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            args=SimpleNamespace(eval_seed=t.config.seed,eval_episodes=1,eval_turns=3)
+            with self.assertRaisesRegex(ValueError,"пересекается"):protocol(root,args,t)
+            self.assertFalse((root/"validation.json").exists())
+
+    def test_interrupt_and_archive_trained_checkpoint(self):
+        from blockblast_ai_lab.learning.storage import compact
+        from blockblast_ai_lab.learning.lab import run
+        from types import SimpleNamespace
+        t=Trainer(TrainConfig(turns=12,rollout_steps=8,batch_size=4,epochs=1),ModelConfig(),torch.device("cpu"))
+        t.ppo()
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            with run_lock(root):
+                m=save_generation(root,t,None)
+                t.ppo()
+                save_generation(root,t,None,m["generation"])
+                compact(root,1)
+            _,state=load_checkpoint(root,1)
+            a=Trainer.restore(state,torch.device("cpu"))
+            b=Trainer.restore(state,torch.device("cpu"))
+            _,a_exp=a.ppo();_,b_exp=b.ppo()
+            self.assertEqual(canonical(a_exp),canonical(b_exp))
+            for key,v in a.model.state_dict().items():
+                torch.testing.assert_close(v,b.model.state_dict()[key],rtol=0,atol=0)
+            args=SimpleNamespace(run_dir=root,updates=0,eval_every=1,keep_raw=1,max_minutes=0,min_free_mib=0,max_storage_mib=0,
+                                 curriculum=None,no_archive=False,eval_seed=None,eval_episodes=1,eval_turns=3)
+            with patch.object(Trainer,"ppo",side_effect=KeyboardInterrupt),contextlib.redirect_stderr(io.StringIO()):
+                result=run(args,torch.device("cpu"))
+            self.assertEqual(result["stop_reason"],"interrupted")
+            self.assertEqual(result["latest_generation"],2)
+            self.assertEqual(result["updates_completed"],0)

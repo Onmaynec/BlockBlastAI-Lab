@@ -61,3 +61,6 @@ jobs:
           python -m unittest discover -s tests -p test_learning.py -v
           blockblast-ai --data-dir ci-data learn train --run-dir ci-data/ml-run --device cpu --threads 1 --bc-steps 8 --bc-epochs 1 --updates 1 --rollout-steps 8 --batch-size 4 --epochs 1 --turns 12
           blockblast-ai --data-dir ci-data learn train --run-dir ci-data/ml-run --device cpu --threads 1 --resume --updates 1
+          blockblast-ai --data-dir ci-data learn loop --run-dir ci-data/ml-run --device cpu --threads 1 --updates 2 --eval-every 1 --eval-episodes 1 --eval-turns 6 --keep-raw 1 --min-free-mib 0 --curriculum
+          blockblast-ai --data-dir ci-data learn history --run-dir ci-data/ml-run
+          blockblast-ai --data-dir ci-data learn evaluate --run-dir ci-data/ml-run --generation 1 --device cpu --threads 1 --episodes 1 --turns 6

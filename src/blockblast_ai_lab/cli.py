@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, title="Команды")
     diag = commands.add_parser("doctor", help="Диагностика Python, ADB, диска и PyTorch/CUDA.")
     diag.add_argument("--skip-ml", action="store_true", help="Пропустить проверку PyTorch.")
+    diag.add_argument("--ml-timeout", type=int, help="Лимит ожидания PyTorch в секундах (1–300).")
     devices = commands.add_parser("devices", help="Обнаружение и проверка устройства ADB.")
     device_commands = devices.add_subparsers(dest="device_command", required=True)
     device_commands.add_parser("list", help="Список устройств и их состояний.")
@@ -91,7 +92,8 @@ def dispatch(args: argparse.Namespace, settings, gateway: AdbGateway) -> dict:
         from .sim.cli import dispatch as dispatch_sim
         return dispatch_sim(args)
     if args.command == "doctor":
-        return doctor(settings, gateway, skip_ml=args.skip_ml)
+        if args.ml_timeout is not None and not 1<=args.ml_timeout<=300:raise ValueError("Лимит ML: 1–300 секунд.")
+        return doctor(settings, gateway, skip_ml=args.skip_ml, ml_timeout=args.ml_timeout)
     if args.command == "devices":
         if args.device_command == "list":
             return {"devices": [device.to_dict() for device in gateway.devices()]}
@@ -214,6 +216,8 @@ def render_human(command: str, result: dict) -> str:
         if "device_error" in adb:
             lines.append(f"Список устройств: {adb['device_error']}")
         lines.append(f"ML: {messages.get(ml['status'], ml['status'])}")
+        if ml.get("status")=="timeout":
+            lines.append(f"Проверка не завершилась за {ml.get('timeout_s','?')} с; это не доказывает отсутствие CUDA. Повторите doctor --ml-timeout 300.")
         if ml.get("device"):
             lines.append(f"GPU: {ml['device']}")
         if ml.get("error"):

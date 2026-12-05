@@ -1,5 +1,6 @@
 """Behavior Cloning + строго on-policy PPO для одной последовательной арены."""
 from dataclasses import asdict, dataclass
+import copy
 import math
 import statistics
 import time
@@ -72,6 +73,7 @@ class Trainer:
         self.episode_index=0;self.env=ParticleArena(ArenaConfig(max_turns=config.turns),config.seed)
         self.steps=0;self.updates=0;self.bc_samples=0;self.bc_updates=0;self.completed_episodes=0
         self.last_metrics={}
+        self.curriculum=False
 
     @property
     def parameters(self):
@@ -131,6 +133,11 @@ class Trainer:
         self.last_metrics={"phase":"bc","samples":steps,"epochs":epochs,"loss":statistics.mean(losses),"train_accuracy":statistics.mean(accuracies),"elapsed_s":time.perf_counter()-start}
         return self.last_metrics,{"schema_version":1,"phase":"bc","source":"heuristic","initial":initial,"records":records,"final":env.snapshot()}
 
+    def next_arena_config(self):
+        # Меняется только распределение новых объектов, не размеры и не физика.
+        levels=(1,2,3,4) if self.episode_index<10 else (1,2,3,4,5) if self.episode_index<30 else (1,2,3,4,5,6)
+        return ArenaConfig(max_turns=self.config.turns,spawn_levels=levels) if self.curriculum else ArenaConfig(max_turns=self.config.turns)
+
     def rollout(self):
         self.model.eval()
         initial=self.env.snapshot()
@@ -139,6 +146,7 @@ class Trainer:
             obs=self.env.observe()
             action,logp,value=self._sample(obs)
             seed=self.env.seed
+            arena_config=asdict(self.env.config)
             result=self.env.step(self.model.action(action))
             done=result["terminated"] or result["truncated"]
             # Bootstrap только для реального ограничителя времени, не для unsettled.
@@ -146,10 +154,10 @@ class Trainer:
                 next_value=self._value(result["observation"]) if result["reason"]=="turn_limit" else 0.
                 scores.append(result["observation"]["score"])
                 self.completed_episodes+=1;self.episode_index+=1
-                self.env=ParticleArena(self.env.config,self.config.seed+self.episode_index)
+                self.env=ParticleArena(self.next_arena_config(),self.config.seed+self.episode_index)
             else:
                 next_value=None
-            records.append({"seed":seed,"observation":obs,"action_index":action,"old_logprob":logp,"value":value,
+            records.append({"seed":seed,"arena_config":arena_config,"observation":obs,"action_index":action,"old_logprob":logp,"value":value,
                             "next_value":next_value,"boundary":done,"transition":result})
         for i,record in enumerate(records):
             if record["next_value"] is None:
@@ -196,7 +204,7 @@ class Trainer:
                 "torch_rng":torch.get_rng_state(),"cuda_rng":torch.cuda.get_rng_state_all() if self.device.type=="cuda" else [],
                 "environment":self.env.snapshot(),"episode_index":self.episode_index,"steps":self.steps,"updates":self.updates,
                 "bc_samples":self.bc_samples,"bc_updates":self.bc_updates,"completed_episodes":self.completed_episodes,"last_metrics":self.last_metrics,
-                "device":str(self.device)}
+                "device":str(self.device),"curriculum":self.curriculum}
 
     @classmethod
     def restore(cls,state,device):
@@ -206,7 +214,7 @@ class Trainer:
             trainer=cls(TrainConfig(**state["config"]),ModelConfig(**state["model_config"]),device)
             trainer.model.load_state_dict(state["model"],strict=True)
             if any(not bool(torch.isfinite(p).all()) for p in trainer.model.parameters()):raise ValueError("Неконечные веса.")
-            trainer.optimizer.load_state_dict(state["optimizer"])
+            trainer.optimizer.load_state_dict(copy.deepcopy(state["optimizer"]))
             for values in trainer.optimizer.state.values():
                 for tensor in values.values():
                     if isinstance(tensor,torch.Tensor) and not bool(torch.isfinite(tensor).all()):
@@ -222,6 +230,8 @@ class Trainer:
                 setattr(trainer,key,value)
             if trainer.env.seed!=trainer.config.seed+trainer.episode_index or trainer.env.config.max_turns!=trainer.config.turns or trainer.env.terminated or trainer.env.truncated or trainer.completed_episodes!=trainer.episode_index:
                 raise ValueError("Несогласованное состояние арены.")
+            trainer.curriculum=state.get("curriculum",False)
+            if type(trainer.curriculum) is not bool:raise ValueError("Некорректный curriculum.")
             trainer.last_metrics=state["last_metrics"]
             return trainer
         except (KeyError,TypeError,RuntimeError,IndexError) as exc:

@@ -7,14 +7,18 @@ from ..sim.environment import ArenaConfig,ParticleArena
 from ..sim.policies import choose_action
 
 
-def evaluate(trainer,seed,episodes,turns):
+def validate_protocol(trainer,seed,episodes,turns,*,future_episodes=0,future_bc=0):
     if type(episodes) is not int or not 1<=episodes<=30 or type(turns) is not int or not 1<=turns<=300 or type(seed) is not int or not 0<=seed<=2**63-episodes:
         raise ValueError("Оценка: 1–30 эпизодов, 1–300 ходов, допустимый seed.")
     end=seed+episodes-1
-    training=(trainer.config.seed,trainer.config.seed+trainer.episode_index)
-    bc=(trainer.config.seed+2**32,trainer.config.seed+2**32+trainer.bc_samples)
+    training=(trainer.config.seed,trainer.config.seed+trainer.episode_index+future_episodes)
+    bc=(trainer.config.seed+2**32,trainer.config.seed+2**32+trainer.bc_samples+future_bc)
     if any(seed<=hi and end>=lo for lo,hi in (training,bc)):
         raise ValueError("Seed оценки пересекается с диапазоном обучающих эпизодов.")
+
+
+def evaluate(trainer,seed,episodes,turns):
+    validate_protocol(trainer,seed,episodes,turns)
     trainer.model.eval()
     rows=[]
     for i in range(episodes):

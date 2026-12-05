@@ -25,7 +25,9 @@ try:
         if torch.cuda.is_available():
             result["device"] = torch.cuda.get_device_name(0)
             result["vram_bytes"] = torch.cuda.get_device_properties(0).total_memory
-            result["cuda"] = (torch.tensor([2., 3.], device="cuda") * 2).sum().item() == 10
+            probe = torch.tensor([2., 3.], device="cuda", requires_grad=True)
+            (probe * probe).sum().backward()
+            result["cuda"] = torch.equal(probe.grad.cpu(), torch.tensor([4., 6.]))
             torch.cuda.synchronize()
             result["status"] = "cuda_ready" if result["cuda"] else "cuda_error"
 except Exception as exc:
@@ -45,12 +47,12 @@ def probe_torch(timeout: float) -> dict:
             raise ValueError("Некорректный ответ диагностики.")
         return parsed
     except subprocess.TimeoutExpired:
-        return {"status": "timeout", "cpu": False, "cuda": False}
+        return {"status": "timeout", "cpu": False, "cuda": False, "timeout_s": timeout}
     except (OSError, ValueError, IndexError) as exc:
         return {"status": "probe_error", "cpu": False, "cuda": False, "error": str(exc)[:500]}
 
 
-def doctor(settings: Settings, gateway: AdbGateway, *, skip_ml: bool = False) -> dict:
+def doctor(settings: Settings, gateway: AdbGateway, *, skip_ml: bool = False, ml_timeout: float | None = None) -> dict:
     report = {"schema_version": 1, "version": __version__, "os": platform.platform(), "python": platform.python_version(), "cpu": {"architecture": platform.machine(), "logical_cores": os.cpu_count()}, "data_dir": str(settings.data_dir)}
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -66,6 +68,6 @@ def doctor(settings: Settings, gateway: AdbGateway, *, skip_ml: bool = False) ->
             report["adb"]["device_error"] = str(exc)
     except DeviceError as exc:
         report["adb"] = {"status": "unavailable", "error": str(exc)}
-    report["ml"] = {"status": "skipped", "cpu": False, "cuda": False} if skip_ml else probe_torch(settings.probe_timeout_s)
+    report["ml"] = {"status": "skipped", "cpu": False, "cuda": False} if skip_ml else probe_torch(settings.probe_timeout_s if ml_timeout is None else ml_timeout)
     report["compute"] = "cuda" if report["ml"].get("cuda") else "cpu" if report["ml"].get("cpu") else "unavailable"
     return report

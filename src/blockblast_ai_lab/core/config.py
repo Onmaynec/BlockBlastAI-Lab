@@ -19,7 +19,7 @@ class Settings:
     adb_executable: str = "adb"
     adb_timeout_s: float = 10.0
     capture_max_bytes: int = 32 * 1024 * 1024
-    probe_timeout_s: float = 30.0
+    probe_timeout_s: float = 120.0
     log_max_bytes: int = 1024 * 1024
     log_backups: int = 3
 
@@ -68,7 +68,7 @@ def load_settings(path: Path | None = None, data_override: Path | None = None) -
         data_dir=data_dir, adb_executable=executable,
         adb_timeout_s=float(_number(adb, "timeout_s", 10, 0.1, 120)),
         capture_max_bytes=int(_number(adb, "capture_max_bytes", 32 * 1024 * 1024, 1024, 128 * 1024 * 1024, integer=True)),
-        probe_timeout_s=float(_number(diagnostics, "probe_timeout_s", 30, 1, 120)),
+        probe_timeout_s=float(_number(diagnostics, "probe_timeout_s", 120, 1, 300)),
         log_max_bytes=int(_number(storage, "log_max_bytes", 1024 * 1024, 4096, 100 * 1024 * 1024, integer=True)),
         log_backups=int(_number(storage, "log_backups", 3, 1, 20, integer=True)),
     )
