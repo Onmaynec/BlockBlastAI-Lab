@@ -4,7 +4,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .classifier import TinyMLP, bootstrap, classify, color_sample
+from .classifier import TinyMLP, bootstrap, classify_evidence, color_sample
 from .contracts import Fruit,GameState
 from .ocr import read_number
 from .dense import dense_candidates
@@ -48,7 +48,7 @@ def _masks(hsv: np.ndarray) -> tuple[np.ndarray,...]:
     return ((h>=29)&(h<=85)&(s>80), (h>=85)&(h<145)&(s>70), ((h>=145)&(s>35))|((h<=3)&(s>35)&(s<155)), (h<=12)&(s>140)&(v>120), (h>=11)&(h<=29)&(s>180), (h>=4)&(h<=20)&(s>75)&(v<225)&(v>65))
 
 
-def candidates(image: np.ndarray, roi: tuple[int,int,int,int], model: TinyMLP, *, board: bool=False, min_radius: float=20, max_radius: float=240) -> tuple[list[Fruit],int]:
+def candidates(image: np.ndarray, roi: tuple[int,int,int,int], model: TinyMLP, *, board: bool=False, min_radius: float=20, max_radius: float=240, radius_hint: bool=False) -> tuple[list[Fruit],int]:
     x0,y0,x1,y1=roi; crop=image[y0:y1,x0:x1]; hsv=cv2.cvtColor(crop,cv2.COLOR_BGR2HSV)
     proposals=[]; unresolved=[]
     for mask in _masks(hsv):
@@ -66,10 +66,11 @@ def candidates(image: np.ndarray, roi: tuple[int,int,int,int], model: TinyMLP, *
                 continue
             try: color=color_sample(image,x,y,r)
             except ValueError: continue
-            level,prob=classify(color,r if board else None,model)
+            level,prob,margin=classify_evidence(color,r if board or radius_hint else None,model)
             confidence=round(float(prob*min(1,fill/.80)),3)
             if level is None: confidence=min(confidence,.42)
-            proposals.append(Fruit(level,round(x,2),round(y,2),round(r,2),confidence))
+            proposals.append(Fruit(level,round(x,2),round(y,2),round(r,2),confidence,
+                                   class_confidence=round(prob,3),class_margin=round(margin,3),geometry_support=round(fill,3),evidence_kind="contour"))
     # Один объект может быть виден сразу в двух масках. Не выдаём дубликат.
     kept=[]
     for fruit in sorted(proposals,key=lambda f:(f.confidence,f.radius),reverse=True):
@@ -88,7 +89,7 @@ def analyze(image: np.ndarray, model: TinyMLP|None=None) -> GameState:
     model=model or bootstrap(); warnings=[]
     fruits,unresolved=dense_candidates(normalized,(max(0,board['x']-21),board['y']-19,min(REF_W,board['x']+board['width']+12),min(REF_H,board['y']+board['height']+9)),model,_masks)
     if unresolved: warnings.append(f"Неоднозначные компоненты внутри поля: {unresolved}.")
-    current,_=candidates(normalized,(30,500,890,699),model,min_radius=28,max_radius=105)
+    current,_=candidates(normalized,(30,500,890,699),model,min_radius=28,max_radius=105,radius_hint=True)
     current=[f for f in current if abs(f.y-board['rim_y'])<65]
     active=current[0] if len(current)==1 else None
     if active is None or active.level is None: warnings.append("Текущий фрукт не подтверждён.")
@@ -106,7 +107,7 @@ def analyze(image: np.ndarray, model: TinyMLP|None=None) -> GameState:
     b={k:(round(v*(sx if k in ('x','width') else sy)) if v is not None else None) for k,v in board.items()}
     evidence=[quality]+[f.confidence for f in fruits+queue]+([active.confidence] if active else [])
     confidence=round(float(min(evidence)),3)
-    return GameState("fruit_merge_candidate",width,height,b,tuple(scaled(f) for f in fruits),scaled(active) if active else None,tuple(scaled(f) for f in queue),score,record,score_conf,record_conf,confidence,warnings=tuple(warnings))
+    return GameState("fruit_merge_candidate",width,height,b,tuple(scaled(f) for f in fruits),scaled(active) if active else None,tuple(scaled(f) for f in queue),score,record,score_conf,record_conf,confidence,warnings=tuple(warnings),anchor_confidence=quality)
 
 
 def overlay(image: np.ndarray,state: GameState) -> np.ndarray:
@@ -114,6 +115,6 @@ def overlay(image: np.ndarray,state: GameState) -> np.ndarray:
     if state.board:
         b=state.board; cv2.rectangle(out,(b['x'],b['y']),(b['x']+b['width'],b['y']+b['height']),(255,210,40),2)
     for f in (*state.fruits,*state.next_queue,*((state.current,) if state.current else ())):
-        x,y,r=round(f.x),round(f.y),round(f.radius); color=(80,220,80) if f.level else (0,160,255)
+        x,y,r=round(f.x),round(f.y),round(f.radius); color=(80,220,80) if f.level and f.confidence>=.60 else (0,160,255)
         cv2.circle(out,(x,y),r,color,2); cv2.putText(out,f"L{f.level or '?'} {f.confidence:.2f}",(max(0,x-r),max(18,y-r)),cv2.FONT_HERSHEY_SIMPLEX,.55,color,2,cv2.LINE_AA)
     return out

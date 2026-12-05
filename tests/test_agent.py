@@ -19,10 +19,10 @@ from blockblast_ai_lab.core.config import Settings
 from blockblast_ai_lab.core.contracts import FrameGeometry,Observation
 from blockblast_ai_lab.core.errors import DeviceError
 from blockblast_ai_lab.devices.adb import AdbGateway,Device,parse_foreground,parse_display_size
-from blockblast_ai_lab.agent.controller import LiveFrame,inspect,run_session
+from blockblast_ai_lab.agent.controller import LiveFrame,Observer,inspect,run_session
 from blockblast_ai_lab.agent.policy import choose_plan,Policy
 from blockblast_ai_lab.agent.session import read_status,request_stop
-from blockblast_ai_lab.agent.state import UnsafeState,ready,same_position,to_policy_observation,outcome
+from blockblast_ai_lab.agent.state import UnsafeState,ready,same_position,to_policy_observation,outcome,frame_checks,diagnostics
 from blockblast_ai_lab.vision.contracts import Fruit,GameState
 from blockblast_ai_lab.cli import main
 from test_vision import scene
@@ -54,6 +54,94 @@ def png_for(s):
 def live(s,png=None):
     png=png if png is not None else png_for(s)
     return LiveFrame(Observation.create("phone",FrameGeometry(s.width,s.height),len(png),hashlib.sha256(png).hexdigest()),s,png)
+
+
+class ReliabilityTests(unittest.TestCase):
+    def weak_tail(self):
+        s=state()
+        return replace(s,anchor_confidence=.93,confidence=.50,stable=False,agent_stable=True,
+                       warnings=("Есть объекты с низкой оценкой уверенности.",),
+                       next_queue=(*s.next_queue[:2],replace(s.next_queue[2],confidence=.50)))
+
+    def test_tail_prefix_does_not_invent_slots(self):
+        s=self.weak_tail()
+        self.assertEqual(to_policy_observation(s)["next_queue"],[5,6])
+        self.assertEqual(diagnostics(s)["trusted_queue"],2)
+        self.assertIn("очередь #3",diagnostics(s)["low_objects"][0])
+        for bad in (replace(s,next_queue=s.next_queue[1:]),
+                    replace(s,next_queue=(replace(s.next_queue[0],confidence=.50),*s.next_queue[1:])),
+                    replace(s,agent_stable=False),
+                    replace(s,warnings=(*s.warnings,"Неоднозначные компоненты внутри поля: 1.")),
+                    replace(s,current=replace(s.current,confidence=.50)),
+                    replace(s,anchor_confidence=.50)):
+            with self.assertRaises(UnsafeState):ready(bad)
+        gap=replace(s,next_queue=(s.next_queue[0],replace(s.next_queue[2],confidence=.95)))
+        self.assertEqual(to_policy_observation(gap)["next_queue"],[5])
+
+    def test_circle_evidence_and_no_confidence_inflation(self):
+        s=self.weak_tail()
+        f=replace(fruit(4,160,1510,68),confidence=.50,evidence_kind="circle",
+                  class_confidence=.78,class_margin=.55,geometry_support=.50)
+        s=replace(s,fruits=(f,))
+        self.assertEqual(frame_checks(s)["corroborated_board"],[1])
+        self.assertEqual(s.fruits[0].confidence,.50)
+        for bad in (replace(f,class_margin=.05),replace(f,geometry_support=.45),
+                    replace(f,radius=105),replace(f,evidence_kind="contour"),
+                    replace(f,class_confidence=.70)):
+            with self.assertRaisesRegex(UnsafeState,"фрукт поля"):ready(replace(s,fruits=(bad,)))
+        with self.assertRaises(UnsafeState):ready(s,.65)
+
+    def test_three_frames_and_queue_consensus(self):
+        s=self.weak_tail()
+        frames=[replace(s,next_queue=(s.next_queue[0],replace(s.next_queue[1],level=7),s.next_queue[2])),
+                s,s,s]
+        gateway=Mock()
+        gateway.foreground_package.return_value="org.example.test"
+        png=png_for(s)
+        def capture(serial):
+            f=live(s,png);return f.observation,f.png
+        gateway.capture.side_effect=capture
+        observer=Observer(gateway,"phone","org.example.test")
+        with patch("blockblast_ai_lab.agent.controller.analyze",side_effect=frames):
+            self.assertFalse(observer.capture().state.agent_stable)
+            self.assertFalse(observer.capture().state.agent_stable)
+            third=observer.capture().state
+            self.assertTrue(third.agent_stable)
+            self.assertFalse(third.stable)
+            self.assertEqual(to_policy_observation(third)["next_queue"],[5])
+            self.assertEqual(to_policy_observation(observer.capture().state)["next_queue"],[5,6])
+        observer.reset()
+        with patch("blockblast_ai_lab.agent.controller.analyze",return_value=s):
+            self.assertFalse(observer.capture().state.agent_stable)
+        gateway.drop.assert_not_called()
+
+    def test_blocked_inspection_saves_actual_frame(self):
+        s=self.weak_tail()
+        s=replace(s,current=replace(s.current,confidence=.50))
+        gateway=Mock()
+        gateway.connect.return_value=Device("phone","device",{})
+        gateway.foreground_package.return_value="org.example.test"
+        png=png_for(s)
+        def capture(serial):
+            f=live(s,png);return f.observation,f.png
+        gateway.capture.side_effect=capture
+        with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.agent.controller.analyze",return_value=s):
+            frame=Path(temp)/"frame.png";overlay=Path(temp)/"overlay.png"
+            result=inspect(gateway,"phone",None,.10,.01,.60,frame,overlay)
+            self.assertFalse(result["ready"])
+            self.assertIn("текущий фрукт",result["reason"])
+            self.assertEqual(frame.read_bytes(),png)
+            self.assertTrue(overlay.is_file())
+            with self.assertRaises(ValueError):inspect(gateway,"phone",None,.10,.01,.60,frame,overlay)
+        gateway.drop.assert_not_called()
+
+    def test_prefix_recheck_and_outcome(self):
+        s=self.weak_tail()
+        a=next_state(s)
+        a=replace(a,next_queue=(a.next_queue[0],replace(a.next_queue[1],confidence=.5),a.next_queue[2]))
+        self.assertEqual(outcome(s,a),"confirmed")
+        self.assertEqual(outcome(s,replace(a,current=fruit(11))),"contradiction")
+        self.assertFalse(same_position(s,replace(s,next_queue=(s.next_queue[0],replace(s.next_queue[1],confidence=.5),s.next_queue[2]))))
 
 
 class InputTests(unittest.TestCase):

@@ -3,7 +3,7 @@ import math
 import cv2
 import numpy as np
 
-from .classifier import PALETTE, TinyMLP, classify, color_sample
+from .classifier import PALETTE, TinyMLP, classify, classify_evidence, color_sample
 from .contracts import Fruit
 
 
@@ -74,7 +74,7 @@ def dense_candidates(image: np.ndarray, roi: tuple[int,int,int,int], model: Tiny
             if fitted is None:
                 continue
             xx,yy,rr,support=fitted
-            known,prob=classify(color_sample(crop,xx,yy,rr),rr,model)
+            known,prob,margin=classify_evidence(color_sample(crop,xx,yy,rr),rr,model)
         except ValueError:
             continue
         if known!=level or support<.48:
@@ -84,7 +84,9 @@ def dense_candidates(image: np.ndarray, roi: tuple[int,int,int,int], model: Tiny
             continue
         confidence=round(float(prob*min(1,support/.75)),3)
         score=confidence*.55+support*.45
-        proposals.append((score,Fruit(level,round(xx+x0,2),round(yy+y0,2),round(rr,2),confidence)))
+        proposals.append((score,Fruit(level,round(xx+x0,2),round(yy+y0,2),round(rr,2),confidence,
+                                     class_confidence=round(prob,3),class_margin=round(margin,3),
+                                     geometry_support=round(support,3),evidence_kind="circle")))
     kept=[]
     for _,f in sorted(proposals,key=lambda item:item[0],reverse=True):
         # Одинаковые кандидаты или физически несовместимые сильные пересечения.

@@ -16,6 +16,8 @@ def add_parser(commands):
         p.add_argument("--wait",type=float,default=20.,help="Лимит ожидания стабильного состояния, секунд (1–120).")
         p.add_argument("--interval",type=float,default=.4,help="Пауза между кадрами, секунд.")
         p.add_argument("--min-confidence",type=float,default=.60,help="Минимум уверенности (0.60–1).")
+    inspect.add_argument("--save-frame",type=Path,help="Сохранить последний фактический кадр, даже если агент не готов.")
+    inspect.add_argument("--overlay",type=Path,help="Новый PNG с разметкой последнего кадра.")
     run.add_argument("--run-dir",type=Path,required=True,help="Каталог обученной модели.")
     run.add_argument("--generation",default="latest",help="latest, best (валидация) или номер поколения.")
     run.add_argument("--device",choices=("auto","cpu","cuda"),default="auto")
@@ -48,7 +50,7 @@ def dispatch(args,settings,gateway):
     from .controller import inspect,run_session
     classifier=TinyMLP.load(args.vision_model) if args.vision_model else None
     if args.agent_command=="inspect":
-        return inspect(gateway,args.serial,classifier,args.wait,args.interval,args.min_confidence)
+        return inspect(gateway,args.serial,classifier,args.wait,args.interval,args.min_confidence,args.save_frame,args.overlay)
     if args.execute and not valid_package(args.package):
         raise ValueError("Для ввода нужен точный --package из agent inspect.")
     if args.package is not None and not valid_package(args.package):
@@ -69,12 +71,24 @@ def dispatch(args,settings,gateway):
                     args.min_confidence,args.gesture,args.max_frame_age,args.save_frames,args.max_minutes,args.max_session_mib,args.min_free_mib)}
 
 
+def diagnostic_lines(d):
+    if not d:return []
+    anchor=d.get("anchor")
+    lines=[f"Якоря экрана: {anchor:.2f}." if anchor is not None else "Якоря экрана: не измерены.",
+           "Стабильность для агента: "+("подтверждена по 3 кадрам." if d.get("agent_stable") else "не подтверждена."),
+           f"Проверенная очередь: {d['trusted_queue']} из {d['queue_seen']}; дополнительные геометрические подтверждения: {len(d['corroborated_board'])}."]
+    lines.extend("  Низкая оценка: "+s for s in d["low_objects"])
+    return lines
+
+
 def render(result):
     if result["kind"]=="inspect":
         from ..cli import render_state
         return "\n".join([f"Устройство: {result['serial']}; пакет: {result['package']}.",
                            "Готовность к планированию: "+("да" if result["ready"] else "нет"),
-                           *render_state(result["game_state"]),*(["Причина: "+result["reason"]] if result["reason"] else []),
+                           *render_state(result["game_state"]),*diagnostic_lines(result.get("diagnostics")),*(["Причина: "+result["reason"]] if result["reason"] else []),
+                           *(["Кадр: "+result["frame"]] if "frame" in result else []),
+                           *(["Разметка: "+result["overlay"]] if "overlay" in result else []),
                            "Ввод не отправлен."])
     if result["kind"]=="stop":
         return f"Сессия: {result['session']}. "+("Запрошена остановка." if result["stop_requested"] else "Уже завершена.")
@@ -85,6 +99,7 @@ def render(result):
            f"Попыток: {result['attempted']}; отправлено: {result.get('submitted',0)}; подтверждено: {result['confirmed']}; счёт: {result.get('score')}."]
     if plan:lines.append(f"План: {plan['gesture']} ({plan['x']}, {plan['y']}), действий после геометрического фильтра: {plan['safe_candidates']}.")
     if result.get("reason"):lines.append("Причина: "+result["reason"])
+    lines.extend(diagnostic_lines(result.get("last_diagnostics")))
     if result.get("input_uncertain"):lines.append("ВНИМАНИЕ: результат последней попытки неизвестен. Повторный ввод не выполнялся.")
     elif not result.get("input_sent"):lines.append("Ввод не отправлен.")
     return "\n".join(lines)

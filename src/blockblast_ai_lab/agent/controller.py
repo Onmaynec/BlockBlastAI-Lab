@@ -1,15 +1,16 @@
 """Состояния агента: наблюдение → план → перепроверка → ввод → подтверждение."""
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
+from collections import deque
 import sys
 import shutil
 import time
 
 from ..core.errors import CaptureError,DeviceError
-from ..vision.detector import analyze,decode_image
+from ..vision.detector import analyze,decode_image,overlay
 import cv2
 import numpy as np
 from ..vision.tracker import Tracker
-from .state import UnsafeState,ready,same_position,outcome
+from .state import UnsafeState,ready,same_position,outcome,frame_checks,trusted_queue,diagnostics
 from .session import Session
 
 
@@ -21,12 +22,13 @@ class LiveFrame:
 
 
 class Observer:
-    def __init__(self,gateway,serial,package,classifier=None):
+    def __init__(self,gateway,serial,package,classifier=None,min_confidence=.60):
         self.gateway=gateway;self.serial=serial;self.package=package
-        self.classifier=classifier;self.tracker=Tracker()
+        self.classifier=classifier;self.tracker=Tracker();self.min_confidence=min_confidence
+        self.verified=deque(maxlen=3);self.latest=None
 
     def reset(self):
-        self.tracker=Tracker()
+        self.tracker=Tracker();self.verified.clear()
 
     def capture(self):
         if self.gateway.foreground_package(self.serial)!=self.package:
@@ -38,7 +40,23 @@ class Observer:
         if (state.width,state.height)!=(obs.geometry.width,obs.geometry.height):
             raise CaptureError("Размер распознанного кадра не совпадает с PNG.")
         state=self.tracker.update(state,obs.monotonic_ns/1e9)
-        return LiveFrame(obs,state,png)
+        try:frame_checks(state,self.min_confidence)
+        except UnsafeState:
+            self.verified.clear()
+        else:
+            if any(not same_position(old,state,self.min_confidence,first_only=True) for old in self.verified):
+                self.verified.clear()
+            self.verified.append(state)
+        prefix=None
+        if len(self.verified)==3:
+            queues=[tuple(f.level for f in trusted_queue(s,self.min_confidence)) for s in self.verified]
+            prefix=0
+            for values in zip(*queues):
+                if len(set(values))!=1:break
+                prefix+=1
+        state=replace(state,agent_stable=len(self.verified)==3 and bool(prefix),agent_queue_prefix=prefix)
+        self.latest=LiveFrame(obs,state,png)
+        return self.latest
 
 
 def same_visual_region(before,after):
@@ -71,7 +89,7 @@ def wait_for_state(observer,timeout,interval,min_confidence,cancelled,prior=None
             reason=str(exc)
         else:
             if prior is None:return frame
-            flag=outcome(prior.state,frame.state)
+            flag=outcome(prior.state,frame.state,min_confidence)
             if flag=="confirmed":return frame
             if flag=="contradiction":raise UnsafeState("Наблюдаемый переход противоречит счёту, геометрии или очереди.")
             reason="Изменение поля и очереди не подтверждено."
@@ -79,10 +97,14 @@ def wait_for_state(observer,timeout,interval,min_confidence,cancelled,prior=None
     raise UnsafeState("Таймаут ожидания: "+reason)
 
 
-def inspect(gateway,serial,classifier,timeout,interval,min_confidence):
+def inspect(gateway,serial,classifier,timeout,interval,min_confidence,save_frame=None,overlay_path=None):
+    outputs=[p for p in (save_frame,overlay_path) if p is not None]
+    if len({p.resolve() for p in outputs})!=len(outputs):raise ValueError("Кадр и разметка должны иметь разные имена.")
+    for p in outputs:
+        if p.suffix.lower()!=".png" or p.exists():raise ValueError(f"Нужен новый PNG-файл: {p}.")
     device=gateway.connect(serial)
     package=gateway.foreground_package(device.serial)
-    observer=Observer(gateway,device.serial,package,classifier)
+    observer=Observer(gateway,device.serial,package,classifier,min_confidence)
     # Отдаём даже неподтверждённое наблюдение, но не разрешаем действия.
     last=None
     deadline=time.monotonic()+timeout;reason="Состояние не подтверждено."
@@ -94,8 +116,20 @@ def inspect(gateway,serial,classifier,timeout,interval,min_confidence):
         if last.state.screen!="fruit_merge_candidate":break
         time.sleep(interval)
     if last is None:raise UnsafeState("Не получен кадр.")
-    return {"kind":"inspect","serial":device.serial,"package":package,"ready":reason is None,
-            "reason":reason,"observation":last.observation.to_dict(),"game_state":last.state.to_dict(),"input_sent":False}
+    result={"kind":"inspect","serial":device.serial,"package":package,"ready":reason is None,
+            "reason":reason,"observation":last.observation.to_dict(),"game_state":last.state.to_dict(),
+            "diagnostics":diagnostics(last.state,min_confidence),"input_sent":False}
+    if save_frame:
+        save_frame.parent.mkdir(parents=True,exist_ok=True)
+        with save_frame.open("xb") as file:file.write(last.png)
+        result["frame"]=str(save_frame.resolve())
+    if overlay_path:
+        ok,encoded=cv2.imencode(".png",overlay(decode_image(last.png),last.state))
+        if not ok:raise ValueError("Не удалось создать разметку.")
+        overlay_path.parent.mkdir(parents=True,exist_ok=True)
+        with overlay_path.open("xb") as file:file.write(encoded.tobytes())
+        result["overlay"]=str(overlay_path.resolve())
+    return result
 
 
 def run_session(gateway,serial,package,policy,classifier,root,execute,steps,timeout,interval,min_confidence,
@@ -105,7 +139,7 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
     session=Session(root,serial,package,policy.identity,execute,save_frames)
     print(f"Сессия: {session.path.resolve()}",file=sys.stderr,flush=True)
     if policy.warning:print("Предупреждение: "+policy.warning,file=sys.stderr,flush=True)
-    observer=Observer(gateway,serial,package,classifier)
+    observer=Observer(gateway,serial,package,classifier,min_confidence)
     started=time.monotonic();prior=None
     reason="Лимит ходов."
     def check_disk():
@@ -123,8 +157,8 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
             before=prior or wait_for_state(observer,timeout,interval,min_confidence,session.cancelled)
             prior=None
             plan=policy.plan(before.state,session.status["confirmed"],min_confidence,gesture)
-            session.event("plan",{"before":session.frame("before",before),"plan":plan},phase="planned",
-                          score=before.state.score,plan=plan)
+            session.event("plan",{"before":session.frame("before",before),"plan":plan,"diagnostics":diagnostics(before.state,min_confidence)},phase="planned",
+                          score=before.state.score,plan=plan,last_diagnostics=diagnostics(before.state,min_confidence))
             print(f"G{policy.identity['generation']}: счёт {before.state.score}; уровень {before.state.current.level}; "
                   f"сброс ({plan['x']}, {plan['y']}), кандидатов {plan['safe_candidates']}.",file=sys.stderr,flush=True)
             if not execute:
@@ -132,7 +166,7 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
             # Новый кадр после вычисления политики. Ввод не повторяется при расхождении.
             final=observer.capture()
             ready(final.state,min_confidence)
-            if not same_position(before.state,final.state) or not same_visual_region(before,final):raise UnsafeState("Позиция изменилась после планирования; ввод отменён.")
+            if not same_position(before.state,final.state,min_confidence) or not same_visual_region(before,final):raise UnsafeState("Позиция изменилась после планирования; ввод отменён.")
             check_cancel(session.cancelled)
             if max_minutes and time.monotonic()-started>=max_minutes*60:
                 reason="Лимит времени.";break
@@ -152,4 +186,13 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
         reason="Остановка Ctrl+C."
     except (DeviceError,CaptureError,ValueError,OSError,RuntimeError) as exc:
         reason=str(exc)
+    # При блокировке до первого плана раньше не было кадра и даже счёта в журнале.
+    last=getattr(observer,"latest",None)
+    if isinstance(last,LiveFrame) and reason not in ("Лимит ходов.","Режим без ввода: один план."):
+        try:
+            diagnostic=diagnostics(last.state,min_confidence)
+            session.event("diagnostic",{"last":session.frame("diagnostic",last),"diagnostics":diagnostic,"reason":reason},
+                          score=last.state.score,last_diagnostics=diagnostic)
+        except (OSError,ValueError) as exc:
+            print("Не удалось сохранить диагностический кадр: "+str(exc),file=sys.stderr,flush=True)
     return session.stop(reason)

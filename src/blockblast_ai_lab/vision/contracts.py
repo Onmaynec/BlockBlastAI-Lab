@@ -12,6 +12,10 @@ class Fruit:
     track_id: int | None = None
     vx: float | None = None
     vy: float | None = None
+    class_confidence: float | None = None
+    class_margin: float | None = None
+    geometry_support: float | None = None
+    evidence_kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +38,9 @@ class GameState:
     input_allowed: bool = False
     source: str = "fruit_merge_vision"
     motion_stable: bool | None = None
+    anchor_confidence: float | None = None
+    agent_stable: bool | None = None
+    agent_queue_prefix: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

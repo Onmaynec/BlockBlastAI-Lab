@@ -99,7 +99,7 @@ def bootstrap() -> TinyMLP:
     return TinyMLP.fit(data,np.repeat(np.arange(1,12),120),epochs=220)
 
 
-def classify(hsv: np.ndarray, radius: float | None, model: TinyMLP) -> tuple[int | None,float]:
+def classify_evidence(hsv: np.ndarray, radius: float | None, model: TinyMLP) -> tuple[int | None,float,float]:
     delta=np.abs(PALETTE[:,:3]-hsv); delta[:,0]=np.minimum(delta[:,0],180-delta[:,0])
     distance=np.sum((delta/np.array([9,33,38]))**2,axis=1)
     logits=-.5*distance
@@ -110,5 +110,11 @@ def classify(hsv: np.ndarray, radius: float | None, model: TinyMLP) -> tuple[int
     neural=model.predict(hsv)
     combined=.72*geometric+.28*neural
     index=int(np.argmax(combined)); value=float(combined[index])
-    if value<.43 or distance[index]>12: return None,value
-    return index+1,value
+    margin=value-float(np.partition(combined,-2)[-2])
+    if value<.43 or distance[index]>12: return None,value,margin
+    return index+1,value,margin
+
+
+def classify(hsv: np.ndarray, radius: float | None, model: TinyMLP) -> tuple[int | None,float]:
+    level,confidence,_=classify_evidence(hsv,radius,model)
+    return level,confidence
