@@ -81,10 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_sim_parser(commands)
     from .learning.cli import add_parser as add_learn_parser
     add_learn_parser(commands)
+    from .agent.cli import add_parser as add_agent_parser
+    add_agent_parser(commands)
     return parser
 
 
 def dispatch(args: argparse.Namespace, settings, gateway: AdbGateway) -> dict:
+    if args.command == "agent":
+        from .agent.cli import dispatch as dispatch_agent
+        return dispatch_agent(args,settings,gateway)
     if args.command == "learn":
         from .learning.cli import dispatch as dispatch_learn
         return dispatch_learn(args)
@@ -199,6 +204,9 @@ def render_state(state):
 
 
 def render_human(command: str, result: dict) -> str:
+    if command == "agent":
+        from .agent.cli import render
+        return render(result)
     if command == "learn":
         from .learning.cli import render
         return render(result)

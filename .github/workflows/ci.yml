@@ -59,6 +59,7 @@ jobs:
         run: |
           python -c "import torch; print(torch.__version__)"
           python -m unittest discover -s tests -p test_learning.py -v
+          python -m unittest discover -s tests -p test_agent.py -v
           blockblast-ai --data-dir ci-data learn train --run-dir ci-data/ml-run --device cpu --threads 1 --bc-steps 8 --bc-epochs 1 --updates 1 --rollout-steps 8 --batch-size 4 --epochs 1 --turns 12
           blockblast-ai --data-dir ci-data learn train --run-dir ci-data/ml-run --device cpu --threads 1 --resume --updates 1
           blockblast-ai --data-dir ci-data learn loop --run-dir ci-data/ml-run --device cpu --threads 1 --updates 2 --eval-every 1 --eval-episodes 1 --eval-turns 6 --keep-raw 1 --min-free-mib 0 --curriculum

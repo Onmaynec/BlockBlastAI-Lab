@@ -35,3 +35,6 @@ ci-data/
 *.pt.gz
 experience-*.json.gz
 validation-*.json
+
+/agent-data/
+/session-*/

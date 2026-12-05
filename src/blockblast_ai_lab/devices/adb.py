@@ -1,4 +1,4 @@
-"""ADB gateway: только обнаружение, проверка и наблюдение."""
+"""ADB: наблюдение и ограниченный одноразовый ввод в проверенное приложение."""
 from dataclasses import asdict, dataclass
 import hashlib
 import re
@@ -6,6 +6,7 @@ import struct
 import subprocess
 import zlib
 from typing import Callable
+from time import monotonic_ns
 
 from ..core.config import Settings
 from ..core.contracts import FrameGeometry, Observation
@@ -151,3 +152,72 @@ class AdbGateway:
         data = self._run("-s", device.serial, "exec-out", "screencap", "-p")
         geometry = inspect_png(data, self.settings.capture_max_bytes)
         return Observation.create(device.serial, geometry, len(data), hashlib.sha256(data).hexdigest()), data
+
+
+    def foreground_package(self, serial: str) -> str:
+        # Только активное окно. Не ищем произвольные пакеты в дампе.
+        device=self.connect(serial)
+        output=self._run("-s",device.serial,"shell","dumpsys","window").decode("utf-8",errors="replace")
+        return parse_foreground(output)
+
+    def display_geometry(self, serial: str) -> FrameGeometry:
+        output=self._run("-s",serial,"shell","wm","size").decode("utf-8",errors="replace")
+        return parse_display_size(output)
+
+    def drop(self, observation: Observation, package: str, x: int, y: int, *,
+             start: tuple[int,int] | None=None, max_age_s: float=5., cancelled=lambda:False) -> None:
+        """Одна команда, без повторов. Подтверждение результата делает агент."""
+        if not valid_package(package):raise DeviceError("Некорректный пакет приложения.")
+        serial=observation.serial
+        self.connect(serial)
+        geometry=observation.geometry
+        points=[(x,y)]+([start] if start else [])
+        if any(type(px) is not int or type(py) is not int or not 0<=px<geometry.width or not 0<=py<geometry.height for px,py in points):
+            raise DeviceError("Координаты ввода выходят за экран.")
+        if self.display_geometry(serial)!=geometry:
+            raise DeviceError("Размер дисплея отличается от кадра; ввод запрещён.")
+        if self.foreground_package(serial)!=package:
+            raise DeviceError("Активное приложение сменилось; ввод запрещён.")
+        age=(monotonic_ns()-observation.monotonic_ns)/1e9
+        if not 0<=age<=max_age_s:
+            raise DeviceError("Кадр устарел; ввод запрещён.")
+        if cancelled():raise DeviceError("Запрошена остановка; ввод запрещён.")
+        if start is None:self._run("-s",serial,"shell","input","touchscreen","tap",str(x),str(y))
+        else:self._run("-s",serial,"shell","input","touchscreen","swipe",str(start[0]),str(start[1]),str(x),str(y),"220")
+
+
+_PACKAGE=re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
+
+
+def valid_package(package):
+    return isinstance(package,str) and _PACKAGE.fullmatch(package) is not None
+
+
+def parse_foreground(output):
+    def extract(key):
+        matches=[]
+        for line in output.splitlines():
+            if line.strip().startswith(key+"="):
+                match=re.search(r"(?:^|\s)([A-Za-z][A-Za-z0-9_.]*)/[A-Za-z0-9_.$]+(?=\s|[}])",line)
+                matches.append(match.group(1) if match else None)
+        return matches
+    current=extract("mCurrentFocus");focused=extract("mFocusedApp")
+    if len(set(current))!=1 or not valid_package(current[0]):
+        raise DeviceError("Не удалось однозначно определить активное окно Android.")
+    package=current[0]
+    if focused and set(focused)!={package}:
+        raise DeviceError("Активное окно и приложение Android не совпадают.")
+    return package
+
+
+def parse_display_size(output):
+    sizes={}
+    for line in output.splitlines():
+        match=re.fullmatch(r"(Physical|Override) size:\s*(\d+)x(\d+)",line.strip())
+        if match:
+            name=match[1]
+            if name in sizes:raise DeviceError("Неоднозначный размер дисплея.")
+            sizes[name]=tuple(map(int,match.groups()[1:]))
+    if "Physical" not in sizes:raise DeviceError("Не удалось определить размер дисплея.")
+    try:return FrameGeometry(*sizes.get("Override",sizes["Physical"]))
+    except ValueError as exc:raise DeviceError(str(exc)) from exc
