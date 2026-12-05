@@ -17,9 +17,9 @@ class ConfigTests(unittest.TestCase):
             config = root / "lab.toml"
             config.write_text('schema_version=1\n[storage]\ndata_dir="local"\n[adb]\ntimeout_s=3.5\n', encoding="utf-8")
             settings = load_settings(config)
-            self.assertEqual(settings.data_dir, root / "local")
+            self.assertEqual(settings.data_dir, (root / "local").resolve())
             self.assertEqual(settings.adb_timeout_s, 3.5)
-            self.assertEqual(load_settings(config, root / "override").data_dir, root / "override")
+            self.assertEqual(load_settings(config, root / "override").data_dir, (root / "override").resolve())
 
     def test_invalid_config(self):
         with tempfile.TemporaryDirectory() as temp:
