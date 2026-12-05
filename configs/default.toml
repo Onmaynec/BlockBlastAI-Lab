@@ -1,0 +1,15 @@
+# Конфигурация v1. Путь данных по умолчанию определяется ОС.
+schema_version = 1
+
+[adb]
+executable = "adb"
+timeout_s = 10
+capture_max_bytes = 33554432
+
+[diagnostics]
+probe_timeout_s = 30
+
+[storage]
+# data_dir = "../data"
+log_max_bytes = 1048576
+log_backups = 3

@@ -1,0 +1,38 @@
+name: Проверки
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.12']
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Установка пакета
+        run: python -m pip install .
+      - name: Тесты
+        run: python -m unittest discover -s tests -v
+      - name: Проверка CLI
+        run: |
+          blockblast-ai --version
+          blockblast-ai --help
+          blockblast-ai --data-dir ci-data --json doctor --skip-ml
+          blockblast-ai --data-dir ci-data --json geometry --frame 100 100 --roi 0 0 100 100 --point 1 1

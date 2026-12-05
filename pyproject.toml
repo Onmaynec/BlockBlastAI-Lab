@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blockblast-ai-lab"
+version = "0.1.0"
+description = "Локальная исследовательская платформа для физических головоломок"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+blockblast-ai = "blockblast_ai_lab.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
