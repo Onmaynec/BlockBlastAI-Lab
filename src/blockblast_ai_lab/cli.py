@@ -76,10 +76,15 @@ def build_parser() -> argparse.ArgumentParser:
     geometry.add_argument("--frame", nargs=2, type=int, required=True, metavar=("W", "H"), help="Размер кадра в пикселях.")
     geometry.add_argument("--roi", nargs=4, type=int, required=True, metavar=("X", "Y", "W", "H"), help="Область интереса в пикселях.")
     geometry.add_argument("--point", nargs=2, type=float, required=True, metavar=("U", "V"), help="Координаты от 0 до 1.")
+    from .sim.cli import add_parser as add_sim_parser
+    add_sim_parser(commands)
     return parser
 
 
 def dispatch(args: argparse.Namespace, settings, gateway: AdbGateway) -> dict:
+    if args.command == "sim":
+        from .sim.cli import dispatch as dispatch_sim
+        return dispatch_sim(args)
     if args.command == "doctor":
         return doctor(settings, gateway, skip_ml=args.skip_ml)
     if args.command == "devices":
@@ -187,6 +192,9 @@ def render_state(state):
 
 
 def render_human(command: str, result: dict) -> str:
+    if command == "sim":
+        from .sim.cli import render_report
+        return render_report(result)
     if command == "doctor":
         adb = result["adb"]
         ml = result["ml"]
