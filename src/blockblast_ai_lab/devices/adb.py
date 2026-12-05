@@ -10,6 +10,7 @@ from typing import Callable
 from ..core.config import Settings
 from ..core.contracts import FrameGeometry, Observation
 from ..core.errors import CaptureError, DeviceError
+from .preference import selected_serial
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -139,7 +140,7 @@ class AdbGateway:
         return parse_devices(self._run("devices", "-l").decode("utf-8", errors="replace"))
 
     def connect(self, serial: str | None = None) -> Device:
-        device = select_device(self.devices(), serial)
+        device = select_device(self.devices(), serial if serial is not None else selected_serial(self.settings.data_dir))
         state = self._run("-s", device.serial, "get-state").decode("utf-8", errors="replace").strip()
         if state != "device":
             raise DeviceError(f"Устройство {device.serial} сменило состояние: {state or 'неизвестно'}.")

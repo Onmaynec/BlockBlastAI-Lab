@@ -2,6 +2,7 @@ import hashlib
 from pathlib import Path
 import struct
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock
 import zlib
@@ -59,6 +60,27 @@ class AdbTests(unittest.TestCase):
         self.assertEqual(obs.status, "observed_unclassified")
         self.assertEqual(self.runner.call_args.args[0], ["adb", "-s", "emulator-5554", "exec-out", "screencap", "-p"])
         self.assertEqual(self.runner.call_count, 3)
+
+    def test_persistent_device_and_no_fallback(self):
+        from blockblast_ai_lab.devices.preference import save_selected_serial, selected_serial
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            self.assertIsNone(selected_serial(root))
+            save_selected_serial(root,"phone")
+            self.assertEqual(selected_serial(root),"phone")
+            gateway=AdbGateway(Settings(root),self.runner)
+            self.runner.side_effect=[completed(b"List of devices attached\nphone device\nemulator-5554 device\n"),completed(b"device\n")]
+            self.assertEqual(gateway.connect().serial,"phone")
+            self.runner.side_effect=[completed(b"List of devices attached\nemulator-5554 device\n")]
+            with self.assertRaises(DeviceError):
+                gateway.connect()
+            self.runner.side_effect=[completed(b"List of devices attached\nemulator-5554 device\n"),completed(b"device\n")]
+            self.assertEqual(gateway.connect("emulator-5554").serial,"emulator-5554")
+            self.assertEqual(selected_serial(root),"phone")
+            (root/"device.json").write_text("bad",encoding="utf-8")
+            self.runner.side_effect=[completed(b"List of devices attached\nemulator-5554 device\n")]
+            with self.assertRaises(DeviceError):
+                gateway.connect()
 
     def test_disconnect_before_capture(self):
         self.runner.side_effect = [completed(b"List of devices attached\nx device\n"), completed(b"offline\n")]

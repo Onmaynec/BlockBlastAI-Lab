@@ -7,6 +7,7 @@ import numpy as np
 from .classifier import TinyMLP, bootstrap, classify, color_sample
 from .contracts import Fruit,GameState
 from .ocr import read_number
+from .dense import dense_candidates
 
 REF_W,REF_H=921,2048
 
@@ -85,7 +86,7 @@ def analyze(image: np.ndarray, model: TinyMLP|None=None) -> GameState:
     board,quality=calibrate(normalized)
     if board is None: return GameState("unknown",width,height,warnings=("Якоря игрового экрана не подтверждены.",))
     model=model or bootstrap(); warnings=[]
-    fruits,unresolved=candidates(normalized,(board['x'],board['y'],board['x']+board['width'],board['y']+board['height']),model,board=True,min_radius=25)
+    fruits,unresolved=dense_candidates(normalized,(max(0,board['x']-21),board['y']-19,min(REF_W,board['x']+board['width']+12),min(REF_H,board['y']+board['height']+9)),model,_masks)
     if unresolved: warnings.append(f"Неоднозначные компоненты внутри поля: {unresolved}.")
     current,_=candidates(normalized,(30,500,890,699),model,min_radius=28,max_radius=105)
     current=[f for f in current if abs(f.y-board['rim_y'])<65]

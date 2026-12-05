@@ -57,6 +57,60 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(state.input_allowed)
         self.assertEqual(overlay(image,state).shape,image.shape)
 
+    def test_touching_and_large_fruit(self):
+        image=scene(False)
+        expected=[(300,1418,11,227),(445,1125,4,68),(580,1125,4,68),(730,1485,7,122),(600,1300,3,52),(96,1570,1,30)]
+        for x,y,level,radius in expected:
+            circle(image,x,y,radius,level)
+        state=analyze(image)
+        self.assertEqual(len(state.fruits),len(expected))
+        self.assertEqual(sorted(f.level for f in state.fruits),sorted(e[2] for e in expected))
+        for x,y,level,radius in expected:
+            f=min((f for f in state.fruits if f.level==level),key=lambda f:(f.x-x)**2+(f.y-y)**2)
+            self.assertAlmostEqual(f.x,x,delta=6)
+            self.assertAlmostEqual(f.y,y,delta=6)
+            self.assertAlmostEqual(f.radius,radius,delta=8)
+        self.assertFalse(state.input_allowed)
+
+    def test_score_without_serif(self):
+        from blockblast_ai_lab.vision.ocr import read_number
+        image=np.full((46,308,3),bgr([0,105,143]),np.uint8)
+        color=bgr([22,35,250])
+        cv2.fillConvexPoly(image,np.array([(30,7),(37,7),(37,41),(31,41),(31,16),(24,20),(24,13)],np.int32),color)
+        for i,digit in enumerate("0970"):
+            cv2.putText(image,digit,(51+i*40,40),cv2.FONT_HERSHEY_SIMPLEX,1.3,color,3)
+        score,confidence=read_number(image)
+        self.assertEqual(score,10970)
+        self.assertGreater(confidence,.67)
+
+    def test_motion_without_reliable_recognition(self):
+        state=GameState("fruit_merge_candidate",921,2048,board={"x":30},fruits=(Fruit(4,100,1200,68,.99),),current=Fruit(4,460,615,68,.99),next_queue=(Fruit(5,602,345,30,.49),),warnings=("Неопределённость",))
+        tracker=Tracker()
+        tracker.update(state,1.)
+        tracker.update(state,2.)
+        result=tracker.update(state,3.)
+        self.assertTrue(result.motion_stable)
+        self.assertFalse(result.stable)
+        self.assertFalse(result.input_allowed)
+
+    def test_capture_and_overlay_same_frame(self):
+        with tempfile.TemporaryDirectory() as temp, patch("blockblast_ai_lab.cli.AdbGateway") as gateway:
+            root=Path(temp)
+            image=root/"frame.png"
+            overlay=root/"overlay.png"
+            data=cv2.imencode(".png",scene())[1].tobytes()
+            gateway.return_value.settings.data_dir=root
+            gateway.return_value.capture.return_value=(Observation.create("phone",FrameGeometry(921,2048),len(data),"test"),data)
+            args=["--data-dir",temp,"--json","vision","inspect","--save-frame",str(image),"--overlay",str(overlay)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(args),0)
+            self.assertEqual(image.read_bytes(),data)
+            self.assertTrue(overlay.exists())
+            gateway.return_value.capture.assert_called_once()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args),4)
+            self.assertEqual(image.read_bytes(),data)
+
     def test_empty_and_rescaled(self):
         for size in [(921,2048),(1080,2400),(691,1536)]:
             s=analyze(cv2.resize(scene(False),size))

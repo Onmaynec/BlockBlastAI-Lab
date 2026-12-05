@@ -9,9 +9,10 @@ from . import __version__
 from .core.capture_store import save_capture
 from .core.config import load_settings
 from .core.contracts import FrameGeometry, Region
-from .core.errors import LabError
+from .core.errors import LabError, CaptureError
 from .core.journal import Journal
 from .devices.adb import AdbGateway
+from .devices.preference import selected_serial, save_selected_serial
 from .diagnostics.doctor import doctor
 
 
@@ -45,6 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     device_commands.add_parser("list", help="Список устройств и их состояний.")
     connect = device_commands.add_parser("connect", help="Проверить подключённое устройство (без изменения настроек).")
     connect.add_argument("--serial", help="Идентификатор подключённого устройства.")
+    select = device_commands.add_parser("select", help="Сохранить проверенное устройство как основное.")
+    select.add_argument("--serial", required=True, help="Идентификатор подключённого устройства.")
+    device_commands.add_parser("selected", help="Показать локальный выбор устройства.")
+    device_commands.add_parser("forget", help="Сбросить локальный выбор устройства.")
     capture = commands.add_parser("capture", help="Получить и сохранить PNG-кадр экрана.")
     capture.add_argument("--serial", help="Идентификатор устройства.")
     capture.add_argument("--output", type=Path, help="Путь нового PNG-файла (не перезаписывается).")
@@ -53,6 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = vision_commands.add_parser("inspect", help="Распознать игровой экран с подключённого телефона.")
     inspect.add_argument("--serial", help="Идентификатор устройства.")
     inspect.add_argument("--raw", action="store_true", help="Только проверка PNG, без распознавания.")
+    inspect.add_argument("--save-frame", type=Path, help="Сохранить исходный PNG того же кадра без перезаписи.")
     analyze = vision_commands.add_parser("analyze", help="Распознать сохранённое изображение без ADB.")
     analyze.add_argument("--image", type=Path, required=True, help="PNG, JPEG или WebP.")
     watch = vision_commands.add_parser("watch", help="Наблюдать несколько кадров без ввода.")
@@ -79,6 +85,15 @@ def dispatch(args: argparse.Namespace, settings, gateway: AdbGateway) -> dict:
     if args.command == "devices":
         if args.device_command == "list":
             return {"devices": [device.to_dict() for device in gateway.devices()]}
+        if args.device_command == "select":
+            device = gateway.connect(args.serial)
+            save_selected_serial(settings.data_dir, device.serial)
+            return {"selected_serial": device.serial, "status": "saved"}
+        if args.device_command == "selected":
+            return {"selected_serial": selected_serial(settings.data_dir), "status": "reported"}
+        if args.device_command == "forget":
+            (settings.data_dir / "device.json").unlink(missing_ok=True)
+            return {"selected_serial": None, "status": "forgotten"}
         return {"device": gateway.connect(args.serial).to_dict(), "status": "connected"}
     if args.command == "capture":
         observation, data = gateway.capture(args.serial)
@@ -99,8 +114,8 @@ def dispatch_vision(args, gateway):
         from .vision.training import train_manifest
         return train_manifest(args.manifest, args.output_model)
     if args.vision_command == "inspect" and args.raw:
-        if args.model or args.overlay:
-            raise ValueError("--raw несовместим с --model и --overlay.")
+        if args.model or args.overlay or args.save_frame:
+            raise ValueError("--raw несовместим с --model, --overlay и --save-frame; используйте capture.")
         observation, _ = gateway.capture(args.serial)
         return {"observation": observation.to_dict(), "recognition": "not_requested", "input_sent": False}
     model = TinyMLP.load(args.model) if args.model else None
@@ -118,6 +133,14 @@ def dispatch_vision(args, gateway):
             state = tracker.update(detector.analyze(detector.decode_image(data), model), timestamp)
             frames.append({"observation": obs.to_dict(), "game_state": state.to_dict()})
         return {"frames": frames, "recognition": "candidate", "input_sent": False}
+    output_paths = [p for p in (args.overlay, getattr(args, "save_frame", None)) if p is not None]
+    if len({p.expanduser().resolve() for p in output_paths}) != len(output_paths):
+        raise CaptureError("Исходный снимок и визуализация должны иметь разные имена.")
+    for path in output_paths:
+        if path.suffix.lower() != ".png":
+            raise CaptureError("Выходной файл должен иметь расширение .png.")
+        if path.exists():
+            raise CaptureError(f"Файл уже существует: {path}. Перезапись запрещена.")
     result = {"recognition": "candidate", "input_sent": False}
     if args.vision_command == "analyze":
         image = detector.load_image(args.image)
@@ -126,6 +149,8 @@ def dispatch_vision(args, gateway):
         observation, data = gateway.capture(args.serial)
         result["observation"] = observation.to_dict()
         image = detector.decode_image(data)
+        if args.save_frame:
+            result["path"] = str(save_capture(gateway.settings.data_dir, observation, data, args.save_frame))
     state = detector.analyze(image, model)
     result["game_state"] = state.to_dict()
     if args.overlay:
@@ -135,8 +160,11 @@ def dispatch_vision(args, gateway):
         if not ok:
             raise ValueError("Не удалось создать PNG.")
         args.overlay.parent.mkdir(parents=True, exist_ok=True)
-        with args.overlay.open("xb") as file:
-            file.write(data.tobytes())
+        try:
+            with args.overlay.open("xb") as file:
+                file.write(data.tobytes())
+        except FileExistsError as exc:
+            raise CaptureError(f"Файл уже существует: {args.overlay}. Перезапись запрещена.") from exc
         result["overlay"] = str(args.overlay)
     return result
 
@@ -146,12 +174,14 @@ def render_state(state):
         return str(f["level"]) if f and f["level"] is not None else "?"
     screen = "Fruit Merge (кандидат)" if state["screen"] == "fruit_merge_candidate" else "Неизвестный"
     stable = {None: "ещё не проверена", True: "подтверждена по 3 кадрам", False: "не подтверждена"}[state["stable"]]
+    motion = {None: "ещё не проверена", True: "видимые объекты не движутся", False: "не подтверждена"}[state["motion_stable"]]
     return [
         f"Экран: {screen}; {state['width']} × {state['height']}",
         f"Счёт: {state['score'] if state['score'] is not None else '?'}; рекорд: {state['record'] if state['record'] is not None else '?'}",
         f"Фрукты на поле: {len(state['fruits'])}; уровни: " + ", ".join(level(f) for f in state["fruits"]),
         f"Текущий: {level(state['current'])}; очередь: " + ", ".join(level(f) for f in state["next_queue"]),
         f"Оценка уверенности: {state['confidence']:.2f}; стабильность: {stable}",
+        f"Неподвижность наблюдаемых объектов: {motion}",
         *(f"Предупреждение: {w}" for w in state["warnings"]),
     ]
 
@@ -176,12 +206,18 @@ def render_human(command: str, result: dict) -> str:
         return "\n".join(lines)
     if "devices" in result:
         return "\n".join(f"{device['serial']}\t{device['state']}\t{device['attributes'].get('model', '')}" for device in result["devices"]) or "Устройства ADB не найдены."
+    if "selected_serial" in result:
+        if result["selected_serial"] is None:
+            return "Основное устройство не выбрано."
+        return f"Основное устройство: {result['selected_serial']}" + (" (выбор сохранён локально)." if result["status"] == "saved" else ".")
     if "device" in result:
         return f"Устройство {result['device']['serial']} доступно. Настройки не изменены."
     if "frames" in result:
         return "\n".join(line for i, frame in enumerate(result["frames"], 1) for line in [f"Кадр {i}", *render_state(frame["game_state"])]) + "\nВвод не отправлен."
     if "game_state" in result:
         lines = render_state(result["game_state"])
+        if "path" in result:
+            lines.append(f"Исходный кадр: {result['path']}")
         if "overlay" in result:
             lines.append(f"Визуализация: {result['overlay']}")
         return "\n".join(lines + ["Ввод не отправлен."])

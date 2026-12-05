@@ -41,6 +41,17 @@ class CliTests(unittest.TestCase):
                     self.assertNotIn("path", report)
             self.assertEqual(len(list((Path(temp) / "captures").glob("*.png"))), 1)
 
+    def test_select_and_forget(self):
+        with tempfile.TemporaryDirectory() as temp, patch("blockblast_ai_lab.cli.AdbGateway") as gateway:
+            gateway.return_value.connect.return_value.serial="phone"
+            for args,expected in [(["devices","select","--serial","phone"],"phone"),(["devices","selected"],"phone"),(["devices","forget"],None)]:
+                out=io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(main(["--data-dir",temp,"--json",*args]),0)
+                self.assertEqual(json.loads(out.getvalue())["selected_serial"],expected)
+            self.assertFalse((Path(temp)/"device.json").exists())
+            gateway.return_value.connect.assert_called_once_with("phone")
+
     def test_error_exit_and_json(self):
         with tempfile.TemporaryDirectory() as temp, patch("blockblast_ai_lab.cli.AdbGateway") as gateway:
             gateway.return_value.devices.side_effect = DeviceError("нет устройства")

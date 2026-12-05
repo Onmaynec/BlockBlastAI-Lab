@@ -33,6 +33,7 @@ class GameState:
     schema_version: int = 1
     input_allowed: bool = False
     source: str = "fruit_merge_vision"
+    motion_stable: bool | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

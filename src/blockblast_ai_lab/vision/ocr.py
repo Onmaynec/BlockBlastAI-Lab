@@ -36,6 +36,17 @@ def templates() -> list[tuple[int,np.ndarray,int]]:
         mask=np.zeros((100,100),np.uint8)
         cv2.ellipse(mask,(50,50),(20,32),0,0,360,255,thickness,cv2.LINE_8)
         standard=normalize(mask); result.append((0,standard,holes(standard)))
+    # Без нижней засечки: наклонный вход и вертикальный штрих.
+    # Геометрические варианты шрифта, не вырезки из игровых кадров.
+    for width in (10, 13, 16):
+        for slant in (10, 15, 20):
+            mask=np.zeros((100,100),np.uint8)
+            cv2.rectangle(mask,(48,20),(48+width,82),255,-1)
+            cv2.fillConvexPoly(mask,np.array([[48,20],[48+width,20],
+                [48+width,20+width],[48-slant,38+width//2],
+                [48-slant,38],[48,20]],np.int32),255)
+            standard=normalize(mask)
+            result.append((1,standard,holes(standard)))
     return result
 
 

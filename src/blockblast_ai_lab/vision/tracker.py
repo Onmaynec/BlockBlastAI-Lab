@@ -10,6 +10,7 @@ class Tracker:
         self.timestamp: float | None = None
         self.next_id = 1
         self.quiet_pairs = 0
+        self.reliable_pairs = 0
 
     def update(self, state: GameState, timestamp: float) -> GameState:
         if not isfinite(timestamp) or (self.timestamp is not None and timestamp <= self.timestamp):
@@ -20,7 +21,8 @@ class Tracker:
         if state.screen != "fruit_merge_candidate" or not state.board:
             self.previous = None
             self.quiet_pairs = 0
-            return replace(state, stable=False)
+            self.reliable_pairs = 0
+            return replace(state, stable=False, motion_stable=False)
         same_geometry = previous is not None and (previous.width, previous.height) == (state.width, state.height) and previous.board == state.board
         old = previous.fruits if same_geometry else ()
         pairs = []
@@ -36,7 +38,7 @@ class Tracker:
                 matches[i] = old[j]
                 used.add(j)
         tracked = []
-        quiet = bool(same_geometry and len(matches) == len(old) == len(state.fruits) and not state.warnings and previous and not previous.warnings)
+        quiet = bool(same_geometry and len(matches) == len(old) == len(state.fruits) and previous)
         threshold = max(2, state.width*.004)
         for i, fruit in enumerate(state.fruits):
             prior = matches.get(i)
@@ -51,6 +53,10 @@ class Tracker:
         if quiet and previous is not None:
             quiet = state.score == previous.score and state.current is not None and previous.current is not None and state.current.level == previous.current.level and tuple(f.level for f in state.next_queue) == tuple(f.level for f in previous.next_queue)
         self.quiet_pairs = self.quiet_pairs + 1 if quiet else 0
-        result = replace(state, fruits=tuple(tracked), stable=self.quiet_pairs >= 2 if same_geometry else None)
+        reliable = quiet and not state.warnings and previous is not None and not previous.warnings
+        self.reliable_pairs = self.reliable_pairs + 1 if reliable else 0
+        result = replace(state, fruits=tuple(tracked),
+                         motion_stable=self.quiet_pairs >= 2 if same_geometry else None,
+                         stable=self.reliable_pairs >= 2 if same_geometry else None)
         self.previous = result
         return result

@@ -2,11 +2,11 @@
 
 Локальная исследовательская платформа для обучения игровых нейросетей в физических головоломках. Первая целевая среда — Fruit Merge в Block Blast, запущенная на физическом Android-телефоне, подключённом по USB/ADB. Эмулятор остаётся опциональным устройством. Основное направление — Object Transformer, обучение с подкреплением и прогнозирование последствий действий.
 
-**Текущая версия: 0.2.0 — экспериментальное компьютерное зрение и состояние игры.**
+**Текущая версия: 0.2.1 — надёжность компьютерного зрения.**
 
 Реализованы наблюдение через ADB, локальный анализ кадров, обнаружение области игры и фруктов, распознавание текущего фрукта, очереди и счёта, межкадровый трекинг, небольшая обучаемая цветовая нейросеть. Это экспериментальный профиль, откалиброванный по нескольким изображениям; точность на независимых партиях не подтверждена. Object Transformer, физическая среда, PPO и автопилот ещё не реализованы. Команды этой версии не выполняют клики и не управляют игрой.
 
-## Возможности v0.2.0
+## Возможности v0.2.1
 
 - Детектор кандидатов OpenCV + NumPy MLP, числовое OCR, JSON GameState, неизвестные экраны и предупреждения.
 - Режимы анализа файла, живого кадра и ограниченной серии кадров; PNG-визуализация.
@@ -58,12 +58,13 @@ blockblast-ai devices list
 
 ~~~powershell
 $serial = Read-Host "Введите serial телефона из списка"
-blockblast-ai devices connect --serial $serial
-blockblast-ai vision inspect --serial $serial --overlay .\vision-overlay.png
-blockblast-ai vision watch --serial $serial --frames 5 --interval 0.6
+blockblast-ai devices select --serial $serial
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+blockblast-ai vision inspect --save-frame ".\frame-$stamp.png" --overlay ".\vision-overlay-$stamp.png"
+blockblast-ai vision watch --frames 5 --interval 0.6
 ~~~
 
-Если устройство ровно одно и готово, `--serial` можно опустить. Проверка `devices connect` не меняет настроек. Файл визуализации не перезаписывается; для следующих снимков выбирайте новое имя. Эмуляторы также поддерживаются универсальным ADB-адаптером, однако распознавание требует подходящего портретного профиля.
+Выбор сохраняется локально в каталоге данных, не в Git. При отключении телефона автоматического переключения на эмулятор не происходит. `devices selected` показывает выбор, `devices forget` сбрасывает его. Явный `--serial` переопределяет выбор для одной операции. Если нет сохранённого выбора и устройство ровно одно и готово, `--serial` можно опустить. Проверка `devices connect` не меняет настроек. Файл визуализации не перезаписывается; для следующих снимков выбирайте новое имя. Эмуляторы также поддерживаются универсальным ADB-адаптером, однако распознавание требует подходящего портретного профиля.
 
 Обновление уже установленного проекта:
 
@@ -82,7 +83,10 @@ git pull
 | `blockblast-ai doctor --skip-ml` | Быстрая диагностика без проверки PyTorch |
 | `blockblast-ai devices list` | Состояния устройств |
 | `blockblast-ai devices connect --serial SERIAL` | Проверка конкретного устройства |
-| `blockblast-ai vision inspect --serial SERIAL` | Распознавание экрана; `--raw` — проверка PNG без распознавания |
+| `blockblast-ai devices select --serial SERIAL` | Проверить и сохранить основной телефон |
+| `blockblast-ai devices selected` | Показать выбор |
+| `blockblast-ai devices forget` | Сбросить выбор |
+| `blockblast-ai vision inspect --serial SERIAL` | Распознавание экрана; `--save-frame` сохраняет тот же исходный кадр; `--raw` — только проверка PNG |
 | `blockblast-ai vision analyze --image frame.png --overlay overlay.png` | Анализ файла без ADB |
 | `blockblast-ai vision watch --serial SERIAL --frames 5` | Ограниченное наблюдение с трекингом |
 | `blockblast-ai vision train --manifest vision-data/manifest.json --output-model vision-data/model.json` | Локальное обучение цветовой головы |
@@ -115,6 +119,7 @@ blockblast-ai --data-dir D:\BlockBlastAI-Data --json devices list
 ## Документация
 
 - [Распознавание и разметка](docs/VISION.md)
+- [Приёмка v0.2.1](docs/ACCEPTANCE-v0.2.1.md)
 - [Приёмка v0.2.0](docs/ACCEPTANCE-v0.2.0.md)
 - [Архитектура и конфигурация](docs/ARCHITECTURE.md)
 - [Дорожная карта](ROADMAP.md)
