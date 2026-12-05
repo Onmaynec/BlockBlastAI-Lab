@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "blockblast-ai-lab"
-version = "0.3.0"
+version = "0.4.0"
 description = "Локальная исследовательская платформа для физических головоломок"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy>=2,<3", "opencv-python-headless>=4.10,<6"]
+
+[project.optional-dependencies]
+ml = ["torch>=2.4,<3"]
 
 [project.scripts]
 blockblast-ai = "blockblast_ai_lab.cli:main"

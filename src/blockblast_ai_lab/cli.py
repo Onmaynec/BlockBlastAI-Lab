@@ -78,10 +78,15 @@ def build_parser() -> argparse.ArgumentParser:
     geometry.add_argument("--point", nargs=2, type=float, required=True, metavar=("U", "V"), help="Координаты от 0 до 1.")
     from .sim.cli import add_parser as add_sim_parser
     add_sim_parser(commands)
+    from .learning.cli import add_parser as add_learn_parser
+    add_learn_parser(commands)
     return parser
 
 
 def dispatch(args: argparse.Namespace, settings, gateway: AdbGateway) -> dict:
+    if args.command == "learn":
+        from .learning.cli import dispatch as dispatch_learn
+        return dispatch_learn(args)
     if args.command == "sim":
         from .sim.cli import dispatch as dispatch_sim
         return dispatch_sim(args)
@@ -192,6 +197,9 @@ def render_state(state):
 
 
 def render_human(command: str, result: dict) -> str:
+    if command == "learn":
+        from .learning.cli import render
+        return render(result)
     if command == "sim":
         from .sim.cli import render_report
         return render_report(result)

@@ -36,3 +36,28 @@ jobs:
           blockblast-ai --help
           blockblast-ai --data-dir ci-data --json doctor --skip-ml
           blockblast-ai --data-dir ci-data --json geometry --frame 100 100 --roi 0 0 100 100 --point 1 1
+
+  ml-tests:
+    name: ML CPU / ${{ matrix.os }} / Python 3.12
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Установка CPU PyTorch
+        run: python -m pip install "torch>=2.4,<3" --index-url https://download.pytorch.org/whl/cpu
+      - name: Установка пакета
+        run: python -m pip install ".[ml]"
+      - name: Проверка настоящего обучения и восстановления
+        run: |
+          python -c "import torch; print(torch.__version__)"
+          python -m unittest discover -s tests -p test_learning.py -v
+          blockblast-ai --data-dir ci-data learn train --run-dir ci-data/ml-run --device cpu --threads 1 --bc-steps 8 --bc-epochs 1 --updates 1 --rollout-steps 8 --batch-size 4 --epochs 1 --turns 12
+          blockblast-ai --data-dir ci-data learn train --run-dir ci-data/ml-run --device cpu --threads 1 --resume --updates 1
