@@ -16,6 +16,8 @@ class Fruit:
     class_margin: float | None = None
     geometry_support: float | None = None
     evidence_kind: str | None = None
+    track_missed: int | None = None
+    track_uncertain: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +43,11 @@ class GameState:
     anchor_confidence: float | None = None
     agent_stable: bool | None = None
     agent_queue_prefix: int | None = None
+    profile_id: str | None = None
+    profile_version: int | None = None
+    content_rect: tuple[int, int, int, int] | None = None
+    calibration: dict | None = None
+    tracking_uncertain: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)

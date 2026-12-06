@@ -221,3 +221,197 @@ class VisionTests(unittest.TestCase):
             report=json.loads(out.getvalue())
             self.assertFalse(report["input_sent"])
             self.assertTrue(report["frames"][-1]["game_state"]["stable"])
+
+
+class Reliability064Tests(unittest.TestCase):
+    def test_letterbox_geometry_and_agent_hold(self):
+        from blockblast_ai_lab.agent.state import frame_checks, UnsafeState
+        original=scene()
+        for top,bottom,left,right in [(110,162,0,0),(0,0,115,116),(32,64,16,24)]:
+            padded=cv2.copyMakeBorder(original,top,bottom,left,right,cv2.BORDER_CONSTANT,value=(0,0,0))
+            state=analyze(padded)
+            self.assertEqual(state.screen,"fruit_merge_candidate")
+            self.assertEqual(state.content_rect,(left,top,921,2048))
+            self.assertEqual(state.profile_id,"portrait-9x20-letterbox")
+            self.assertEqual(state.profile_version,1)
+            self.assertAlmostEqual(state.current.x,460+left,delta=2)
+            self.assertAlmostEqual(state.current.y,615+top,delta=2)
+            self.assertAlmostEqual(state.fruits[0].x,140+left,delta=4)
+            self.assertEqual(state.score,440)
+            with self.assertRaisesRegex(UnsafeState,"внешними полосами"):
+                frame_checks(state)
+
+    def test_actual_bottom_and_failed_anchor(self):
+        image=scene(False)
+        image[1655:1662,13:909]=bgr([22,100,250])
+        cv2.rectangle(image,(13,1665),(908,1670),bgr([20,28,253]),-1)
+        state=analyze(image)
+        self.assertEqual(state.board["y"]+state.board["height"],1666)
+        image[130:230,151:770]=bgr([22,100,250])
+        state=analyze(image)
+        self.assertEqual(state.screen,"unknown")
+        self.assertIn("score_panel",state.calibration["failed_anchors"])
+        self.assertIsNone(state.board)
+
+    def test_overlay_blocks_and_landscape_rejected(self):
+        image=scene()
+        cv2.rectangle(image,(230,1140),(700,1370),(90,90,90),-1)
+        state=analyze(image)
+        self.assertEqual(state.screen,"unknown")
+        self.assertEqual(state.calibration["reason"],"possible_overlay")
+        self.assertFalse(state.input_allowed)
+        state=analyze(cv2.rotate(scene(),cv2.ROTATE_90_CLOCKWISE))
+        self.assertEqual(state.calibration["reason"],"unsupported_aspect")
+
+    def state(self):
+        return GameState("fruit_merge_candidate",921,2048,board={"x":30,"y":713,"width":870,"height":943,"rim_y":615,"danger_y":None},
+                         fruits=(Fruit(4,100,1200,68,.99),),current=Fruit(4,460,615,68,.99),score=0,
+                         next_queue=(Fruit(5,602,345,30,.99),))
+
+    def test_missing_reacquire_no_ghost_and_no_stability(self):
+        t=Tracker();s=self.state()
+        first=t.update(s,1)
+        lost=t.update(replace(s,fruits=()),2)
+        self.assertEqual(lost.fruits,())
+        self.assertTrue(lost.tracking_uncertain)
+        recovered=t.update(s,3)
+        self.assertEqual(recovered.fruits[0].track_id,first.fruits[0].track_id)
+        self.assertEqual(recovered.fruits[0].track_missed,1)
+        self.assertFalse(recovered.stable)
+        self.assertFalse(t.update(s,4).stable)
+        self.assertFalse(t.update(s,5).stable)
+        self.assertTrue(t.update(s,6).stable)
+
+    def test_geometry_jitter_and_reset(self):
+        t=Tracker();s=self.state()
+        first=t.update(s,1)
+        shifted=replace(s,board={**s.board,"x":s.board["x"]+2})
+        self.assertEqual(t.update(shifted,2).fruits[0].track_id,first.fruits[0].track_id)
+        self.assertTrue(t.update(s,3).stable)
+        changed=replace(s,board={**s.board,"x":s.board["x"]+20})
+        result=t.update(changed,4)
+        self.assertNotEqual(result.fruits[0].track_id,first.fruits[0].track_id)
+        self.assertIsNone(result.stable)
+        self.assertIsNone(t.update(changed,20).stable)
+
+    def test_ambiguous_merge_and_current_motion(self):
+        t=Tracker();s=self.state()
+        first=t.update(replace(s,fruits=(Fruit(4,75,1200,68,.99),Fruit(4,125,1200,68,.99))),1)
+        result=t.update(s,2)
+        self.assertTrue(result.tracking_uncertain)
+        self.assertNotIn(result.fruits[0].track_id,[f.track_id for f in first.fruits])
+        self.assertFalse(result.stable)
+        merged=t.update(replace(s,fruits=(Fruit(5,100,1200,79,.99),)),3)
+        self.assertFalse(merged.stable)
+        self.assertNotEqual(merged.fruits[0].track_id,result.fruits[0].track_id)
+        self.assertTrue(t.update(GameState("unknown",921,2048),4).tracking_uncertain)
+        t.update(s,5);t.update(s,6)
+        self.assertFalse(t.update(replace(s,current=replace(s.current,x=500)),7).motion_stable)
+
+    def make_manifest(self,root):
+        def obj(level,x,y,r):return {"level":level,"x":x,"y":y,"radius":r}
+        frames=[]
+        for i,split in enumerate(("train","validation","test")):
+            image=scene()
+            image[0,0]=(i+10,100,200)
+            name=split+".png"
+            cv2.imwrite(str(root/name),image)
+            frames.append({"split":split,"device":"d"+str(i),"session":"s"+str(i),"source":"synthetic",
+                           "image":name,"screen":"fruit_merge_candidate","safe_frame":True,
+                           "fruits":[obj(4,140,1510,68),obj(5,400,1510,79)],
+                           "current":obj(4,460,615,68),"score":440,"record":32240,
+                           "next_queue":[obj(level,x,345,28) for x,level in zip([602,682,749,817,884],[4,4,5,5,5])]})
+        image=np.zeros_like(scene())
+        cv2.imwrite(str(root/"unknown.png"),image)
+        frames.append({"split":"test","device":"d2","session":"s2","source":"synthetic","image":"unknown.png",
+                       "screen":"unknown","safe_frame":False,"fruits":[],"current":None,"score":None,"record":None,"next_queue":[]})
+        path=root/"manifest.json"
+        path.write_text(json.dumps({"schema_version":2,"frames":frames}),encoding="utf-8")
+        return path,frames
+
+    def test_evaluate_independent_split_and_cli(self):
+        from blockblast_ai_lab.vision.evaluation import evaluate_manifest
+        with tempfile.TemporaryDirectory() as temp, patch("blockblast_ai_lab.cli.AdbGateway") as gateway:
+            root=Path(temp);path,_=self.make_manifest(root)
+            result=evaluate_manifest(path)["by_source"]["synthetic"]
+            self.assertEqual(result["counts"]["frames"],2)
+            self.assertEqual(result["detection"]["precision"],1)
+            self.assertEqual(result["detection"]["recall"],1)
+            self.assertEqual(result["detection"]["rank_accuracy_matched"],1)
+            self.assertEqual(result["ocr"]["score"]["exact"],1)
+            self.assertEqual(result["queue"]["slot_accuracy"],1)
+            self.assertEqual(result["frame_gate"]["false_allow"],0)
+            stdout=io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(main(["--data-dir",temp,"--json","vision","evaluate","--manifest",str(path)]),0)
+            self.assertFalse(json.loads(stdout.getvalue())["input_sent"])
+            gateway.return_value.capture.assert_not_called()
+
+    def test_dataset_reject_leaks_missing_test_and_bad_annotation(self):
+        from blockblast_ai_lab.vision.evaluation import evaluate_manifest
+        with tempfile.TemporaryDirectory() as temp:
+            path,frames=self.make_manifest(Path(temp));original=json.loads(path.read_text())
+            def check(frames,reason):
+                path.write_text(json.dumps({"schema_version":2,"frames":frames}))
+                with self.assertRaisesRegex(ValueError,reason):evaluate_manifest(path)
+            check([*frames[:2],{**frames[2],"device":"d0"},frames[3]],"device")
+            check([*frames[:2],{**frames[2],"session":"s0"},frames[3]],"session")
+            check(frames[:2],"test")
+            check([*frames[:2],{**frames[2],"image":"train.png"},frames[3]],"Дублирование")
+            check([*frames[:2],{**frames[2],"image":"../train.png"},frames[3]],"внутри каталога")
+            check([*frames[:2],{**frames[2],"fruits":[{"level":4,"x":-1,"y":0,"radius":4}]},frames[3]],"Координаты")
+            path.write_text(json.dumps(original))
+
+    def test_metrics_distinguish_rank_errors_and_false_permissions(self):
+        from blockblast_ai_lab.vision.evaluation import Metrics
+        truth={"screen":"fruit_merge_candidate","safe_frame":False,"fruits":[{"level":5,"x":100,"y":1200,"radius":68}],
+               "current":{"level":4,"x":460,"y":615,"radius":68},"next_queue":[{"level":5,"x":602,"y":345,"radius":30}],"score":0,"record":None}
+        state=replace(self.state(),anchor_confidence=.99,score_confidence=.99)
+        metric=Metrics();metric.add(truth,state,.60)
+        report=metric.report()
+        self.assertEqual(report["detection"]["precision"],1)
+        self.assertEqual(report["detection"]["rank_accuracy_matched"],0)
+        self.assertEqual(report["frame_gate"]["false_allow"],1)
+        self.assertEqual(report["frame_gate"]["recognition_mismatch_allow"],1)
+        self.assertIsNone(report["frame_gate"]["false_block_rate"])
+
+    def test_strong_overlap_remains_blocked(self):
+        from blockblast_ai_lab.agent.state import frame_checks, UnsafeState
+        image=scene(False)
+        circle(image,350,1450,68,4)
+        circle(image,440,1450,79,5)
+        state=analyze(image)
+        self.assertTrue(any("Неоднозначные компоненты" in w for w in state.warnings))
+        with self.assertRaises(UnsafeState):frame_checks(state)
+
+    def test_version_two_train_excludes_test(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path,frames=self.make_manifest(Path(temp));root=path.parent
+            for i,frame in enumerate(frames[:2]):
+                image=np.zeros((120,700,3),np.uint8)
+                labels=[]
+                for level in range(1,12):
+                    x=30+(level-1)*60
+                    circle(image,x,60+i,20,level)
+                    labels.append({"level":level,"x":x,"y":60+i,"radius":20})
+                cv2.imwrite(str(root/frame["image"]),image)
+                frame.update(fruits=labels,screen="fruit_merge_candidate",current=None,
+                             next_queue=[],score=None,record=None,safe_frame=False)
+            path.write_text(json.dumps({"schema_version":2,"frames":frames}))
+            report=train_manifest(path,root/"model.json")
+            self.assertEqual(report["manifest_schema"],2)
+            self.assertEqual(report["train_samples"],11)
+            self.assertEqual(report["validation_samples"],11)
+
+    def test_queue_geometry_not_just_identical_ranks(self):
+        from blockblast_ai_lab.vision.evaluation import Metrics
+        s=self.state()
+        truth={"screen":s.screen,"safe_frame":True,"fruits":[{"level":4,"x":100,"y":1200,"radius":68}],
+               "current":{"level":4,"x":460,"y":615,"radius":68},"next_queue":[{"level":5,"x":602,"y":345,"radius":30}],
+               "score":s.score,"record":None}
+        metric=Metrics()
+        metric.add(truth,replace(s,next_queue=(replace(s.next_queue[0],x=682),)),.60)
+        report=metric.report()
+        self.assertEqual(report["queue"]["rank_exact"],1)
+        self.assertEqual(report["queue"]["exact"],0)
+        self.assertEqual(report["frame_gate"]["false_block"],1)

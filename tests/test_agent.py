@@ -133,6 +133,19 @@ class ReliabilityTests(unittest.TestCase):
             with self.assertRaises(CaptureError):observer.capture()
         gateway.drop.assert_not_called()
 
+    def test_long_capture_gap_resets_agent_consensus(self):
+        s=self.weak_tail();png=png_for(s)
+        gateway=Mock();gateway.foreground_package.return_value="org.example.test"
+        ticks=iter([1,2,3,8,9,10])
+        def capture(serial):
+            f=live(s,png)
+            return replace(f.observation,monotonic_ns=next(ticks)*1_000_000_000),f.png
+        gateway.capture.side_effect=capture
+        observer=Observer(gateway,"phone","org.example.test")
+        with patch("blockblast_ai_lab.agent.controller.analyze",return_value=s):
+            self.assertEqual([observer.capture().state.agent_stable for _ in range(6)],
+                             [False,False,True,False,False,True])
+
     def test_blocked_inspection_saves_actual_frame(self):
         s=self.weak_tail()
         s=replace(s,current=replace(s.current,confidence=.50))

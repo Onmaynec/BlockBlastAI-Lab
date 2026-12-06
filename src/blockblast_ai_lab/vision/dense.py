@@ -88,9 +88,16 @@ def dense_candidates(image: np.ndarray, roi: tuple[int,int,int,int], model: Tiny
                                      class_confidence=round(prob,3),class_margin=round(margin,3),
                                      geometry_support=round(support,3),evidence_kind="circle")))
     kept=[]
+    conflicts=0
     for _,f in sorted(proposals,key=lambda item:item[0],reverse=True):
         # Одинаковые кандидаты или физически несовместимые сильные пересечения.
-        if any(math.hypot(f.x-a.x,f.y-a.y)<max(.58*max(f.radius,a.radius),.76*(f.radius+a.radius)) for a in kept):
+        overlaps=[a for a in kept if math.hypot(f.x-a.x,f.y-a.y)<max(.58*max(f.radius,a.radius),.76*(f.radius+a.radius))]
+        if overlaps:
+            # Не выдаём подавленную физически несовместимую гипотезу за чистое поле.
+            # Близкие центры одного класса — дубликаты; другой класс или явно иной
+            # центр оставляют неопределённость даже при покрытии цветовой маски.
+            if any(f.level!=a.level or math.hypot(f.x-a.x,f.y-a.y)>=.58*max(f.radius,a.radius) for a in overlaps):
+                conflicts+=1
             continue
         kept.append(f)
     # Незакрытые области, включая неудавшиеся разделения, остаются предупреждением.
@@ -101,4 +108,4 @@ def dense_candidates(image: np.ndarray, roi: tuple[int,int,int,int], model: Tiny
     foreground[:,:12]=foreground[:,-12:]=0
     _,_,stats,_=cv2.connectedComponentsWithStats(foreground)
     unresolved=sum(int(s[cv2.CC_STAT_AREA])>=1350 and min(s[cv2.CC_STAT_WIDTH],s[cv2.CC_STAT_HEIGHT])>=22 for s in stats[1:])
-    return sorted(kept,key=lambda f:(f.y,f.x)),int(unresolved)+int(overflow)
+    return sorted(kept,key=lambda f:(f.y,f.x)),int(unresolved)+int(overflow)+conflicts
