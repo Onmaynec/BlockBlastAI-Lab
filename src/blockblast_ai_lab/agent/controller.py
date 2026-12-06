@@ -30,10 +30,10 @@ class Observer:
     def __init__(self,gateway,serial,package,classifier=None,min_confidence=.60):
         self.gateway=gateway;self.serial=serial;self.package=package
         self.classifier=classifier;self.tracker=Tracker();self.min_confidence=min_confidence
-        self.verified=deque(maxlen=3);self.latest=None
+        self.verified=deque(maxlen=3);self.latest=None;self.last_observation_ns=None
 
     def reset(self):
-        self.tracker=Tracker();self.verified.clear()
+        self.tracker=Tracker();self.verified.clear();self.last_observation_ns=None
 
     def capture(self,deadline=None):
         scope=self.gateway.limit(deadline) if isinstance(self.gateway,PinnedAdbGateway) else nullcontext()
@@ -50,7 +50,17 @@ class Observer:
         state=analyze(image,self.classifier)
         if (state.width,state.height)!=(obs.geometry.width,obs.geometry.height):
             raise CaptureError("Размер распознанного кадра не совпадает с PNG.")
-        state=self.tracker.update(state,obs.monotonic_ns/1e9)
+        # На некоторых ОС соседние наблюдения могут иметь одинаковую метку.
+        # Не придумываем время и не засчитываем такой кадр в согласованную серию.
+        stamp=obs.monotonic_ns/1e9
+        if self.last_observation_ns is not None:
+            if obs.monotonic_ns<self.last_observation_ns:
+                self.reset()
+                raise CaptureError("Временная отметка кадра регрессировала.")
+            if stamp<=self.last_observation_ns/1e9:
+                self.reset()
+        self.last_observation_ns=obs.monotonic_ns
+        state=self.tracker.update(state,stamp)
         try:frame_checks(state,self.min_confidence)
         except UnsafeState:
             self.verified.clear()
