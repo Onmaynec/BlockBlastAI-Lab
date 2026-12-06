@@ -60,7 +60,10 @@ class Observer:
             if stamp<=self.last_observation_ns/1e9:
                 self.reset()
         self.last_observation_ns=obs.monotonic_ns
+        had_previous=self.tracker.previous is not None
         state=self.tracker.update(state,stamp)
+        if had_previous and state.motion_stable is None:
+            self.verified.clear()
         try:frame_checks(state,self.min_confidence)
         except UnsafeState:
             self.verified.clear()

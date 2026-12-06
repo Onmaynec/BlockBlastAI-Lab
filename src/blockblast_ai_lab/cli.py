@@ -73,6 +73,10 @@ def build_parser() -> argparse.ArgumentParser:
     train = vision_commands.add_parser("train", help="Обучить классификатор на локальной разметке.")
     train.add_argument("--manifest", type=Path, required=True, help="JSON-манифест размеченных кадров.")
     train.add_argument("--output-model", type=Path, required=True, help="Новый JSON-файл весов.")
+    evaluate = vision_commands.add_parser("evaluate", help="Оценить полный детектор на независимой test-выборке v2.")
+    evaluate.add_argument("--manifest", type=Path, required=True, help="JSON-манифест v2.")
+    evaluate.add_argument("--model", type=Path, help="Локальные JSON-веса классификатора.")
+    evaluate.add_argument("--min-confidence", type=float, default=.60)
     geometry = commands.add_parser("geometry", help="Проверка преобразования координат без ввода.")
     geometry.add_argument("--frame", nargs=2, type=int, required=True, metavar=("W", "H"), help="Размер кадра в пикселях.")
     geometry.add_argument("--roi", nargs=4, type=int, required=True, metavar=("X", "Y", "W", "H"), help="Область интереса в пикселях.")
@@ -136,6 +140,9 @@ def dispatch_vision(args, gateway):
         observation, _ = gateway.capture(args.serial)
         return {"observation": observation.to_dict(), "recognition": "not_requested", "input_sent": False}
     model = TinyMLP.load(args.model) if args.model else None
+    if args.vision_command == "evaluate":
+        from .vision.evaluation import evaluate_manifest
+        return evaluate_manifest(args.manifest, model, args.min_confidence)
     if args.vision_command == "watch":
         if not 2 <= args.frames <= 30 or not .2 <= args.interval <= 10:
             raise ValueError("Нужно 2–30 кадров и интервал от 0.2 до 10 секунд.")
@@ -194,6 +201,7 @@ def render_state(state):
     motion = {None: "ещё не проверена", True: "видимые объекты не движутся", False: "не подтверждена"}[state["motion_stable"]]
     return [
         f"Экран: {screen}; {state['width']} × {state['height']}",
+        f"Профиль: {state.get('profile_id') or '?'} v{state.get('profile_version') or '?'}; область: {state.get('content_rect')}",
         f"Счёт: {state['score'] if state['score'] is not None else '?'}; рекорд: {state['record'] if state['record'] is not None else '?'}",
         f"Фрукты на поле: {len(state['fruits'])}; уровни: " + ", ".join(level(f) for f in state["fruits"]),
         f"Текущий: {level(state['current'])}; очередь: " + ", ".join(level(f) for f in state["next_queue"]),
@@ -240,6 +248,8 @@ def render_human(command: str, result: dict) -> str:
         return f"Основное устройство: {result['selected_serial']}" + (" (выбор сохранён локально)." if result["status"] == "saved" else ".")
     if "device" in result:
         return f"Устройство {result['device']['serial']} доступно. Настройки не изменены."
+    if "by_source" in result:
+        return json.dumps(result,ensure_ascii=False,indent=2)
     if "frames" in result:
         return "\n".join(line for i, frame in enumerate(result["frames"], 1) for line in [f"Кадр {i}", *render_state(frame["game_state"])]) + "\nВвод не отправлен."
     if "game_state" in result:

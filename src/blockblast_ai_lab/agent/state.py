@@ -2,6 +2,7 @@
 from collections import Counter
 import math
 from ..vision.classifier import PALETTE
+from ..vision.tracker import same_geometry
 
 
 class UnsafeState(ValueError):
@@ -83,6 +84,10 @@ def trusted_queue(state,min_confidence=.60):
 def frame_checks(state,min_confidence=.60):
     if state.screen!="fruit_merge_candidate" or not state.board:
         raise UnsafeState("Экран игры не подтверждён.")
+    if state.tracking_uncertain:
+        raise UnsafeState("Неоднозначный трекинг или пропуск объекта; нужна новая серия кадров.")
+    if state.content_rect is not None and state.content_rect!=(0,0,state.width,state.height):
+        raise UnsafeState("Профиль с внешними полосами пока не принят для физического ввода.")
     hard=[warning for warning in state.warnings if warning not in SOFT_WARNINGS]
     if hard:raise UnsafeState("; ".join(hard))
     anchor=state.anchor_confidence if state.anchor_confidence is not None else state.confidence
@@ -153,8 +158,10 @@ def close_fruit(a,b,tolerance):
 
 
 def same_position(a,b,min_confidence=.60,*,first_only=False):
-    if a.board!=b.board or (a.width,a.height)!=(b.width,b.height) or a.score!=b.score or a.current is None or b.current is None:
+    if not same_geometry(a,b) or a.score!=b.score or a.current is None or b.current is None:
         return False
+    # Для физического ввода границы ранее рассчитанного плана должны совпасть точно.
+    if not first_only and a.board!=b.board:return False
     # Для уже рассчитанного плана новый кадр должен подтвердить весь использованный префикс.
     aq=tuple(f.level for f in trusted_queue(a,min_confidence));bq=tuple(f.level for f in trusted_queue(b,min_confidence))
     if first_only:aq=aq[:1]
@@ -192,7 +199,7 @@ def merge_count(before_ranks,after_ranks,dropped_rank):
 
 def outcome(before,after,min_confidence=.60):
     """confirmed только при непротиворечивом изменении поля и текущего ранга."""
-    if before.board!=after.board or (before.width,before.height)!=(after.width,after.height):
+    if not same_geometry(before,after):
         return "contradiction"
     if after.score<before.score:return "contradiction"
     before_ranks=Counter(f.level for f in before.fruits);after_ranks=Counter(f.level for f in after.fruits)
