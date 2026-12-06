@@ -398,7 +398,7 @@ class PolicyTests(unittest.TestCase):
         from blockblast_ai_lab.learning.model import ModelConfig
         from blockblast_ai_lab.learning.checkpoints import save_generation,run_lock
         from test_vision import circle
-        with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.cli.AdbGateway") as gateway:
+        with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.cli.AdbGateway") as gateway,patch("blockblast_ai_lab.core.locks.Path.home",return_value=Path(temp)):
             root=Path(temp);run_dir=root/"train";torch.set_num_threads(1)
             t=Trainer(TrainConfig(rollout_steps=8,batch_size=4,epochs=1),ModelConfig(),torch.device("cpu"))
             with run_lock(run_dir):m=save_generation(run_dir,t,None)
@@ -406,7 +406,8 @@ class PolicyTests(unittest.TestCase):
             for x,level in zip([602,682,749,817,884],[4,5,5,5,4]):circle(after,x,345,28,level)
             circle(after,160,1510,68,4)
             pngs=[cv2.imencode(".png",img)[1].tobytes() for img in (before,after)]
-            gw=gateway.return_value;gw.connect.return_value=Device("phone","device",{})
+            gw=gateway.return_value;gw.connect.return_value=Device("phone","device",{"transport_id":"7"})
+            gw.pinned.return_value=gw
             gw.foreground_package.return_value="org.example.test"
             def capture(serial):
                 png=pngs[int(gw.drop.call_count>0)]

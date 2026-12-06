@@ -15,3 +15,16 @@ class DeviceError(LabError):
 
 class CaptureError(LabError):
     exit_code = 4
+
+
+class RecoveryRequired(LabError):
+    """Предыдущий ввод нельзя повторять без сверки."""
+    exit_code = 8
+
+
+class AdbCancelled(DeviceError):
+    """Локальный клиент ADB остановлен; удалённый эффект может сохраниться."""
+
+
+class AdbDeadline(DeviceError):
+    """Истёк внешний лимит наблюдения."""
