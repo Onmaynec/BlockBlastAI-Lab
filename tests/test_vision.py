@@ -83,6 +83,15 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(score,10970)
         self.assertGreater(confidence,.67)
 
+    def test_ocr_adjacent_digits_dont_merge(self):
+        from blockblast_ai_lab.vision.ocr import read_number
+        image=scene()[182:228,462:770]
+        score,confidence=read_number(image,record=True)
+        self.assertEqual(score,32240)
+        self.assertGreaterEqual(confidence,.67)
+        blank=np.zeros_like(image)
+        self.assertEqual(read_number(blank,record=True),(None,0.))
+
     def test_motion_without_reliable_recognition(self):
         state=GameState("fruit_merge_candidate",921,2048,board={"x":30},fruits=(Fruit(4,100,1200,68,.99),),current=Fruit(4,460,615,68,.99),next_queue=(Fruit(5,602,345,30,.49),),warnings=("Неопределённость",))
         tracker=Tracker()

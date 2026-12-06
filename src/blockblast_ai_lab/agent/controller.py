@@ -2,6 +2,7 @@
 from dataclasses import dataclass,replace
 from collections import deque
 import sys
+import os
 import shutil
 import time
 
@@ -10,7 +11,8 @@ from ..vision.detector import analyze,decode_image,overlay
 import cv2
 import numpy as np
 from ..vision.tracker import Tracker
-from .state import UnsafeState,ready,same_position,outcome,frame_checks,trusted_queue,diagnostics
+from .state import (UnsafeState,ObservationTimeout,UnknownScreen,ContradictoryTransition,
+                    StopRequested,DiskLimit,ready,same_position,outcome,frame_checks,trusted_queue,diagnostics)
 from .session import Session
 
 
@@ -71,7 +73,7 @@ def same_visual_region(before,after):
 
 
 def check_cancel(cancelled):
-    if cancelled():raise UnsafeState("Остановка запрошена пользователем.")
+    if cancelled():raise StopRequested("Остановка запрошена пользователем.")
 
 
 def wait_for_state(observer,timeout,interval,min_confidence,cancelled,prior=None):
@@ -82,7 +84,7 @@ def wait_for_state(observer,timeout,interval,min_confidence,cancelled,prior=None
         check_cancel(cancelled)
         frame=observer.capture()
         if frame.state.screen!="fruit_merge_candidate":
-            raise UnsafeState("Неизвестный экран (включая возможное окончание партии или рекламу).")
+            raise UnknownScreen("Неизвестный экран (включая возможное окончание партии или рекламу).")
         try:
             ready(frame.state,min_confidence)
         except UnsafeState as exc:
@@ -91,10 +93,10 @@ def wait_for_state(observer,timeout,interval,min_confidence,cancelled,prior=None
             if prior is None:return frame
             flag=outcome(prior.state,frame.state,min_confidence)
             if flag=="confirmed":return frame
-            if flag=="contradiction":raise UnsafeState("Наблюдаемый переход противоречит счёту, геометрии или очереди.")
+            if flag=="contradiction":raise ContradictoryTransition("Наблюдаемый переход противоречит счёту, геометрии, рангам или очереди.")
             reason="Изменение поля и очереди не подтверждено."
         time.sleep(min(interval,max(0.,deadline-time.monotonic())))
-    raise UnsafeState("Таймаут ожидания: "+reason)
+    raise ObservationTimeout("Таймаут ожидания: "+reason)
 
 
 def inspect(gateway,serial,classifier,timeout,interval,min_confidence,save_frame=None,overlay_path=None):
@@ -132,8 +134,47 @@ def inspect(gateway,serial,classifier,timeout,interval,min_confidence,save_frame
     return result
 
 
+def diagnostic_frame(session,frame,images,min_free_mib,max_session_mib):
+    """Локальные доказательства последнего кадра даже без --save-frames."""
+    result={"observation":frame.observation.to_dict(),"game_state":frame.state.to_dict()}
+    if not images:
+        result["images_skipped"]="disabled"
+        return result
+    # Сначала оценка необходимого места. Мягкие лимиты не обходятся ради PNG.
+    raw=frame.png
+    try:
+        ok,encoded=cv2.imencode(".png",overlay(decode_image(raw),frame.state))
+        if not ok:raise ValueError("Не удалось создать разметку.")
+        rendered=encoded.tobytes()
+    except (ValueError,cv2.error) as exc:
+        rendered=None;result["overlay_error"]=str(exc)
+    files=[("frame",raw)]
+    if rendered is not None:files.append(("overlay",rendered))
+    needed=sum(len(data) for _,data in files)
+    used=sum(p.stat().st_size for p in session.path.iterdir() if p.is_file())
+    if (shutil.disk_usage(session.path).free-needed<min_free_mib*2**20
+            or max_session_mib and used+needed>max_session_mib*2**20):
+        result["images_skipped"]="disk_limit"
+        return result
+    for label,data in files:
+        name=f"{session.status['attempted']:06d}-diagnostic-{frame.observation.observation_id}-{label}.png"
+        path=session.path/name
+        created=False
+        try:
+            with path.open("xb") as file:
+                created=True;file.write(data);file.flush()
+                os.fsync(file.fileno())
+            result[label]=name
+        except OSError as exc:
+            if created:
+                try:path.unlink(missing_ok=True)
+                except OSError:pass
+            result[label+"_error"]=str(exc)
+    return result
+
+
 def run_session(gateway,serial,package,policy,classifier,root,execute,steps,timeout,interval,min_confidence,
-                gesture,max_age_s,save_frames,max_minutes=0,max_session_mib=256,min_free_mib=128):
+                gesture,max_age_s,save_frames,max_minutes=0,max_session_mib=256,min_free_mib=128,*,diagnostic_images=True):
     if steps<0 or steps>100000 or not 1<=timeout<=120 or not .1<=interval<=3 or not .60<=min_confidence<=1 or not 1<=max_age_s<=15 or not 0<=max_minutes<=100000 or not 0<=max_session_mib<=1000000 or not 0<=min_free_mib<=1000000:
         raise ValueError("Некорректные лимиты агента.")
     session=Session(root,serial,package,policy.identity,execute,save_frames)
@@ -141,16 +182,16 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
     if policy.warning:print("Предупреждение: "+policy.warning,file=sys.stderr,flush=True)
     observer=Observer(gateway,serial,package,classifier,min_confidence)
     started=time.monotonic();prior=None
-    reason="Лимит ходов."
+    reason="Лимит ходов.";stop_reason="step_limit";exit_code=0
     def check_disk():
         if shutil.disk_usage(session.path).free<min_free_mib*2**20:
-            raise UnsafeState("Достигнут резерв свободного диска сессии.")
+            raise DiskLimit("Достигнут резерв свободного диска сессии.")
         if max_session_mib and sum(p.stat().st_size for p in session.path.iterdir() if p.is_file())>=max_session_mib*2**20:
-            raise UnsafeState("Достигнут мягкий лимит размера сессии.")
+            raise DiskLimit("Достигнут мягкий лимит размера сессии.")
     try:
         while steps==0 or session.status["confirmed"]<steps:
             if max_minutes and time.monotonic()-started>=max_minutes*60:
-                reason="Лимит времени.";break
+                reason="Лимит времени.";stop_reason="time_limit";break
             check_cancel(session.cancelled)
             check_disk()
             session.event("observe",phase="observing")
@@ -162,14 +203,14 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
             print(f"G{policy.identity['generation']}: счёт {before.state.score}; уровень {before.state.current.level}; "
                   f"сброс ({plan['x']}, {plan['y']}), кандидатов {plan['safe_candidates']}.",file=sys.stderr,flush=True)
             if not execute:
-                reason="Режим без ввода: один план.";break
+                reason="Режим без ввода: один план.";stop_reason="dry_run";break
             # Новый кадр после вычисления политики. Ввод не повторяется при расхождении.
             final=observer.capture()
             ready(final.state,min_confidence)
             if not same_position(before.state,final.state,min_confidence) or not same_visual_region(before,final):raise UnsafeState("Позиция изменилась после планирования; ввод отменён.")
             check_cancel(session.cancelled)
             if max_minutes and time.monotonic()-started>=max_minutes*60:
-                reason="Лимит времени.";break
+                reason="Лимит времени.";stop_reason="time_limit";break
             check_disk()
             # Намерение на диске раньше отправки. Отсутствие результата — неопределённость, не повод повторить.
             session.event("intent",{"before":session.frame("pre_input",final),"plan":plan},phase="sending",
@@ -183,16 +224,33 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
             print(f"Подтверждён ход {session.status['confirmed']}; счёт {after.state.score}.",file=sys.stderr,flush=True)
             prior=after
     except KeyboardInterrupt:
-        reason="Остановка Ctrl+C."
-    except (DeviceError,CaptureError,ValueError,OSError,RuntimeError) as exc:
-        reason=str(exc)
+        reason="Остановка Ctrl+C.";stop_reason="interrupted";exit_code=130
+    except StopRequested as exc:
+        reason=str(exc);stop_reason="stop_requested";exit_code=0
+    except ObservationTimeout as exc:
+        reason=str(exc);stop_reason="observation_timeout";exit_code=6
+    except UnknownScreen as exc:
+        reason=str(exc);stop_reason="unknown_screen";exit_code=7
+    except ContradictoryTransition as exc:
+        reason=str(exc);stop_reason="contradictory_transition";exit_code=5
+    except DiskLimit as exc:
+        reason=str(exc);stop_reason="disk_limit";exit_code=9
+    except UnsafeState as exc:
+        reason=str(exc);stop_reason="unsafe_state";exit_code=5
+    except DeviceError as exc:
+        reason=str(exc);stop_reason="device_error";exit_code=3
+    except CaptureError as exc:
+        reason=str(exc);stop_reason="capture_error";exit_code=4
+    except (ValueError,OSError,RuntimeError,cv2.error) as exc:
+        reason=str(exc);stop_reason="internal_error";exit_code=1
     # При блокировке до первого плана раньше не было кадра и даже счёта в журнале.
     last=getattr(observer,"latest",None)
-    if isinstance(last,LiveFrame) and reason not in ("Лимит ходов.","Режим без ввода: один план."):
+    if isinstance(last,LiveFrame) and (exit_code!=0 or session.status["input_uncertain"]):
         try:
             diagnostic=diagnostics(last.state,min_confidence)
-            session.event("diagnostic",{"last":session.frame("diagnostic",last),"diagnostics":diagnostic,"reason":reason},
+            snapshot=diagnostic_frame(session,last,diagnostic_images,min_free_mib,max_session_mib)
+            session.event("diagnostic",{"last":snapshot,"diagnostics":diagnostic,"reason":reason,"stop_reason":stop_reason},
                           score=last.state.score,last_diagnostics=diagnostic)
-        except (OSError,ValueError) as exc:
+        except (OSError,ValueError,cv2.error) as exc:
             print("Не удалось сохранить диагностический кадр: "+str(exc),file=sys.stderr,flush=True)
-    return session.stop(reason)
+    return session.stop(reason,stop_reason,exit_code)

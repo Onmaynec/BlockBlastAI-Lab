@@ -37,7 +37,7 @@ class Session:
         self.status={"schema_version":1,"session":str(self.path.resolve()),"serial":serial,"package":package,
                      "model":identity,"execute":execute,"started_at":now(),"phase":"starting",
                      "attempted":0,"submitted":0,"confirmed":0,"score":None,"plan":None,"reason":None,
-                     "input_sent":False,"input_uncertain":False}
+                     "input_sent":False,"input_uncertain":False,"stop_reason":None,"exit_code":None}
         self.event("start")
 
     def snapshot(self):
@@ -65,11 +65,16 @@ class Session:
             result["frame"]=name
         return result
 
-    def stop(self,reason):
+    def stop(self,reason,stop_reason="stopped",exit_code=0):
         uncertain=self.status["attempted"]>self.status["confirmed"]
         # Если команда была вызвана, её эффект может быть неизвестен при разрыве ADB.
         sent=True if self.status["submitted"] else None if uncertain else False
-        self.event("stop",{"reason":reason},phase="stopped",reason=reason,input_sent=sent,input_uncertain=uncertain,finished_at=now())
+        # Даже если пользователь остановил сессию, неопределённый ввод нельзя
+        # выдавать за успех. stop_reason сохраняет первичную причину.
+        if uncertain:exit_code=8
+        self.event("stop",{"reason":reason,"stop_reason":stop_reason,"exit_code":exit_code},
+                   phase="stopped",reason=reason,stop_reason=stop_reason,exit_code=exit_code,
+                   input_sent=sent,input_uncertain=uncertain,finished_at=now())
         return dict(self.status)
 
 

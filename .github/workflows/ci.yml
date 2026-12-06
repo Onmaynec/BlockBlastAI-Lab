@@ -37,6 +37,35 @@ jobs:
           blockblast-ai --data-dir ci-data --json doctor --skip-ml
           blockblast-ai --data-dir ci-data --json geometry --frame 100 100 --roi 0 0 100 100 --point 1 1
 
+  vision-compat:
+    name: Vision / OpenCV ${{ matrix.opencv }} / NumPy ${{ matrix.numpy }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - opencv: '4.10.0.84'
+            numpy: '2.0.2'
+          - opencv: '4.14.0.94'
+            numpy: '2.3.5'
+          - opencv: '5.1.0.95'
+            numpy: '2.5.5'
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Установка контрольной комбинации
+        run: python -m pip install . "opencv-python-headless==${{ matrix.opencv }}" "numpy==${{ matrix.numpy }}"
+      - name: Версии и регрессии зрения/агента
+        run: |
+          python -m pip check
+          python -c "import cv2, numpy; print('OpenCV:', cv2.__version__, 'NumPy:', numpy.__version__)"
+          python -m unittest discover -s tests -p test_vision.py -v
+          python -m unittest discover -s tests -p test_agent.py -v
+
   ml-tests:
     name: ML CPU / ${{ matrix.os }} / Python 3.12
     runs-on: ${{ matrix.os }}

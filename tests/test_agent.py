@@ -206,6 +206,36 @@ class StateTests(unittest.TestCase):
         self.assertEqual(outcome(s,replace(a,score=0)),"contradiction")
         self.assertEqual(outcome(s,replace(a,fruits=())),"contradiction")
 
+    def test_record_optional_for_agent_not_score(self):
+        s=state()
+        missing=replace(s,record=None,record_confidence=0.,warnings=("Рекорд не удалось надёжно прочитать.",))
+        self.assertEqual(ready(missing),s.board)
+        self.assertTrue(same_position(s,missing))
+        with self.assertRaises(UnsafeState):ready(replace(missing,score=None))
+        self.assertFalse(same_position(s,replace(missing,score=s.score+1)))
+
+    def test_outcome_rejects_split_with_equal_mass(self):
+        s=state();a=next_state(s)
+        split=replace(a,fruits=(fruit(3,180,1510,52),fruit(3,400,1510,52)),score=s.score)
+        self.assertEqual(ready(split),s.board)
+        self.assertEqual(outcome(s,split),"contradiction")
+        self.assertEqual(outcome(s,replace(a,fruits=())),"contradiction")
+        self.assertEqual(outcome(s,replace(a,score=s.score)),"confirmed")
+
+    def test_outcome_accepts_directed_chain_only_with_score_evidence(self):
+        s=replace(state(),fruits=(fruit(4,180,1510,68),fruit(5,400,1510,79)))
+        a=replace(next_state(s),fruits=(fruit(6,250,1510,102),),score=s.score+20)
+        self.assertEqual(outcome(s,a),"confirmed")
+        self.assertEqual(outcome(s,replace(a,score=s.score)),"pending")
+        self.assertEqual(outcome(s,replace(a,score=s.score-1)),"contradiction")
+        # Младший объект не может появиться за счёт дробления старшего.
+        self.assertEqual(outcome(s,replace(a,fruits=(fruit(3,200,1510,52),fruit(3,320,1510,52),fruit(5,470,1510,79),fruit(4,620,1510,68)))),"contradiction")
+
+    def test_outcome_max_rank_disappearance_not_accepted(self):
+        s=replace(state(),current=fruit(11,460,615,227),fruits=(fruit(11,240,1400,227),))
+        a=replace(next_state(s),fruits=())
+        self.assertEqual(outcome(s,a),"contradiction")
+
     def test_actual_synthetic_vision_inspection(self):
         gateway=Mock();gateway.connect.return_value=Device("phone","device",{})
         gateway.foreground_package.return_value="org.example.test"
@@ -282,6 +312,59 @@ class ControllerTests(unittest.TestCase):
             self.assertTrue(session.cancelled())
             session.stop("Остановка")
             self.assertFalse(request_stop(session.path)["stop_requested"])
+
+    def test_structured_exit_codes_and_cli(self):
+        s=state()
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            result,_=self.run_frames(root,[s],execute=False)
+            self.assertEqual((result["stop_reason"],result["exit_code"]),("dry_run",0))
+            result,_=self.run_frames(root,[replace(s,screen="unknown")])
+            self.assertEqual((result["stop_reason"],result["exit_code"]),("unknown_screen",7))
+            result,_=self.run_frames(root,[s,s,replace(s,screen="unknown")])
+            self.assertEqual((result["stop_reason"],result["exit_code"]),("unknown_screen",8))
+            with patch("blockblast_ai_lab.cli.dispatch",return_value={"kind":"session",**result}),contextlib.redirect_stdout(io.StringIO()):
+                code=main(["--data-dir",temp,"--json","agent","run","--run-dir",temp])
+            self.assertEqual(code,8)
+            result,_=self.run_frames(root,[s,s],send_error=DeviceError("Ошибка ADB"))
+            self.assertEqual((result["stop_reason"],result["exit_code"]),("device_error",8))
+
+    def test_timeout_cancel_and_device_before_input(self):
+        from blockblast_ai_lab.agent.state import ObservationTimeout,StopRequested
+        with tempfile.TemporaryDirectory() as temp:
+            gateway=Mock();policy=Mock();policy.identity={"generation":1};policy.warning=None
+            for error,reason,code in [(ObservationTimeout("таймаут"),"observation_timeout",6),
+                                      (StopRequested("остановка"),"stop_requested",0),
+                                      (DeviceError("ADB"),"device_error",3),
+                                      (KeyboardInterrupt(),"interrupted",130)]:
+                with patch("blockblast_ai_lab.agent.controller.wait_for_state",side_effect=error),contextlib.redirect_stderr(io.StringIO()):
+                    result=run_session(gateway,"phone","org.example.test",policy,None,Path(temp),True,1,1,.1,.6,"tap",5,False)
+                self.assertEqual((result["stop_reason"],result["exit_code"]),(reason,code))
+            gateway.drop.assert_not_called()
+
+    def test_diagnostic_images_default_optout_and_disk_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);gateway=Mock();policy=Mock();policy.identity={"generation":1};policy.warning=None
+            frame=live(replace(state(),screen="unknown"))
+            for images,free,expected in [(True,0,None),(False,0,"disabled"),(True,1,"disk_limit")]:
+                with patch("blockblast_ai_lab.agent.controller.Observer") as observer,contextlib.redirect_stderr(io.StringIO()):
+                    observer.return_value.capture.return_value=frame
+                    observer.return_value.latest=frame
+                    # При проверке перед ходом место есть; перед PNG резерв уже недоступен.
+                    from collections import namedtuple
+                    Disk=namedtuple("Disk","total used free")
+                    with patch("blockblast_ai_lab.agent.controller.shutil.disk_usage",side_effect=[Disk(10**9,0,10**9),Disk(10**9,0,0)] if free else None,return_value=Disk(10**9,0,10**9)):
+                        result=run_session(gateway,"phone","org.example.test",policy,None,root,True,1,1,.1,.6,"tap",5,False,min_free_mib=free,diagnostic_images=images)
+                path=Path(result["session"])
+                events=[json.loads(line) for line in (path/"events.jsonl").read_text(encoding="utf-8").splitlines()]
+                diagnostic=next(e["details"]["last"] for e in events if e["kind"]=="diagnostic")
+                if expected:
+                    self.assertEqual(diagnostic["images_skipped"],expected)
+                    self.assertFalse(list(path.glob("*.png")))
+                else:
+                    self.assertEqual((path/diagnostic["frame"]).read_bytes(),frame.png)
+                    self.assertTrue((path/diagnostic["overlay"]).is_file())
+            gateway.drop.assert_not_called()
 
     def test_cli_execute_requires_package_before_adb(self):
         with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.cli.AdbGateway") as gateway,contextlib.redirect_stderr(io.StringIO()):

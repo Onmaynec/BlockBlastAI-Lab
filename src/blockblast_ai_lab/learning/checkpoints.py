@@ -1,5 +1,4 @@
 """Локальный реестр поколений: неизменяемые файлы, атомарный latest и блокировка."""
-import contextlib
 import gzip
 import hashlib
 import io
@@ -11,34 +10,7 @@ import tempfile
 import torch
 
 from ..sim.experiments import canonical
-
-
-@contextlib.contextmanager
-def run_lock(root: Path,*,busy_message="Этот каталог уже занят обучением."):
-    root.mkdir(parents=True,exist_ok=True)
-    file=(root/".training.lock").open("a+b")
-    locked=False
-    try:
-        # Блокировка ОС снимается и при аварийном завершении процесса.
-        if os.name=="nt":
-            import msvcrt
-            file.seek(0,os.SEEK_END)
-            if file.tell()==0:file.write(b"0");file.flush()
-            file.seek(0)
-            try:msvcrt.locking(file.fileno(),msvcrt.LK_NBLCK,1)
-            except OSError as exc:raise ValueError(busy_message) from exc
-        else:
-            import fcntl
-            try:fcntl.flock(file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except OSError as exc:raise ValueError(busy_message) from exc
-        locked=True
-        yield
-    finally:
-        if locked:
-            if os.name=="nt":
-                file.seek(0);msvcrt.locking(file.fileno(),msvcrt.LK_UNLCK,1)
-            else:fcntl.flock(file.fileno(),fcntl.LOCK_UN)
-        file.close()
+from ..core.locks import run_lock  # Сохранён совместимый импорт для старых вызовов.
 
 
 def sha256(path):

@@ -54,7 +54,9 @@ def read_number(image: np.ndarray, *, record: bool=False) -> tuple[int|None,floa
     hsv=cv2.cvtColor(image,cv2.COLOR_BGR2HSV); h,s,v=cv2.split(hsv)
     mask=((h>=75)&(h<=110)&(s>60)&(v>140)) if record else ((h>=8)&(h<=40)&(s<100)&(v>190))
     mask=mask.astype(np.uint8)*255
-    mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    # Вертикальное замыкание устраняет разрывы штрихов, не склеивая
+    # соседние цифры по горизонтали (особенно узкие промежутки между 4 и 0).
+    mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,1),np.uint8))
     contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
     boxes=sorted([cv2.boundingRect(c) for c in contours if cv2.contourArea(c)>25], key=lambda b:b[0])
     if not boxes or len(boxes)>9: return None,0.0

@@ -1,5 +1,4 @@
 """Команды агента. Ввод только в run --execute с явным пакетом."""
-import hashlib
 from pathlib import Path
 from .session import read_status,request_stop
 from ..devices.adb import valid_package
@@ -31,7 +30,8 @@ def add_parser(commands):
     run.add_argument("--session-dir",type=Path,help="Корневой каталог локальных сессий.")
     run.add_argument("--max-session-mib",type=int,default=256,help="Мягкий лимит каталога; 0 — без ограничения.")
     run.add_argument("--min-free-mib",type=int,default=128,help="Резерв свободного диска.")
-    run.add_argument("--save-frames",action="store_true",help="Локальные PNG для диагностики (по умолчанию только структурированные состояния).")
+    run.add_argument("--save-frames",action="store_true",help="Сохранять PNG всех шагов (по умолчанию только при критической остановке).")
+    run.add_argument("--no-diagnostic-images",action="store_true",help="Не сохранять PNG/разметку при критической остановке.")
     for command,help_text in (("status","Последний записанный статус."),("stop","Запросить остановку текущей сессии."),("panel","Компактная панель поверх окон с кнопкой Stop.")):
         p=sub.add_parser(command,help=help_text)
         p.add_argument("--session",type=Path,required=True,help="Каталог конкретной сессии, напечатанный агентом.")
@@ -58,17 +58,16 @@ def dispatch(args,settings,gateway):
     if not args.execute and args.steps!=1:raise ValueError("Без --execute выполняется только один план.")
     # Сначала загружаем неизменяемое поколение; затем подключаем телефон.
     from .policy import Policy
-    from ..learning.checkpoints import run_lock
+    from ..core.locks import device_lock
     policy=Policy(args.run_dir,args.generation,args.device,args.threads)
     device=gateway.connect(args.serial)
     package=gateway.foreground_package(device.serial)
     if args.package is not None and package!=args.package:
         raise ValueError("Активное приложение не совпадает с указанным --package.")
-    lock=settings.data_dir/"agent-locks"/hashlib.sha256(device.serial.encode()).hexdigest()
-    with run_lock(lock,busy_message="На этом устройстве уже запущена сессия агента."):
+    with device_lock(device.serial):
         return {"kind":"session",**run_session(gateway,device.serial,package,policy,classifier,
                     args.session_dir or settings.data_dir/"agent",args.execute,args.steps,args.wait,args.interval,
-                    args.min_confidence,args.gesture,args.max_frame_age,args.save_frames,args.max_minutes,args.max_session_mib,args.min_free_mib)}
+                    args.min_confidence,args.gesture,args.max_frame_age,args.save_frames,args.max_minutes,args.max_session_mib,args.min_free_mib,diagnostic_images=not args.no_diagnostic_images)}
 
 
 def diagnostic_lines(d):
@@ -99,6 +98,7 @@ def render(result):
            f"Попыток: {result['attempted']}; отправлено: {result.get('submitted',0)}; подтверждено: {result['confirmed']}; счёт: {result.get('score')}."]
     if plan:lines.append(f"План: {plan['gesture']} ({plan['x']}, {plan['y']}), действий после геометрического фильтра: {plan['safe_candidates']}.")
     if result.get("reason"):lines.append("Причина: "+result["reason"])
+    if result.get("stop_reason") is not None:lines.append(f"Код причины: {result['stop_reason']}; код завершения: {result['exit_code']}.")
     lines.extend(diagnostic_lines(result.get("last_diagnostics")))
     if result.get("input_uncertain"):lines.append("ВНИМАНИЕ: результат последней попытки неизвестен. Повторный ввод не выполнялся.")
     elif not result.get("input_sent"):lines.append("Ввод не отправлен.")
