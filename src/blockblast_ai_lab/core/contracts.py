@@ -47,10 +47,15 @@ class Observation:
     sha256: str
     schema_version: int = SCHEMA_VERSION
     status: str = "observed_unclassified"
+    capture_duration_ms: float | None = None
 
     @classmethod
-    def create(cls, serial: str, geometry: FrameGeometry, capture_bytes: int, sha256: str) -> "Observation":
-        return cls(str(uuid4()), serial, datetime.now(timezone.utc).isoformat(), monotonic_ns(), geometry, capture_bytes, sha256)
+    def create(cls, serial: str, geometry: FrameGeometry, capture_bytes: int, sha256: str, *,
+               started_ns: int | None=None, started_at: str | None=None) -> "Observation":
+        end=monotonic_ns()
+        return cls(str(uuid4()), serial, started_at or datetime.now(timezone.utc).isoformat(),
+                   end if started_ns is None else started_ns, geometry, capture_bytes, sha256,
+                   capture_duration_ms=None if started_ns is None else (end-started_ns)/1e6)
 
     def to_dict(self) -> dict:
         return asdict(self)

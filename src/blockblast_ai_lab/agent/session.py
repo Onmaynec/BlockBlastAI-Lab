@@ -24,21 +24,27 @@ def atomic_json(path,value):
             except PermissionError:
                 if attempt==4:raise
                 time.sleep(.04)
+        # В POSIX фиксируем и запись каталога после rename. Windows не
+        # поддерживает fsync каталога через стандартный интерфейс Python.
+        if os.name!="nt":
+            fd=os.open(path.parent,os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
     finally:
         if temp is not None:temp.unlink(missing_ok=True)
 
 
 class Session:
-    def __init__(self,root,serial,package,identity,execute,save_frames):
+    def __init__(self,root,serial,package,identity,execute,save_frames,*,transport_id=None):
         root.mkdir(parents=True,exist_ok=True)
         self.path=root/("session-"+datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")+"-"+uuid4().hex[:8])
         self.path.mkdir()
         self.save_frames=save_frames
         self.status={"schema_version":1,"session":str(self.path.resolve()),"serial":serial,"package":package,
-                     "model":identity,"execute":execute,"started_at":now(),"phase":"starting",
+                     "model":identity,"execute":execute,"transport_id":transport_id,"started_at":now(),"phase":"starting",
                      "attempted":0,"submitted":0,"confirmed":0,"score":None,"plan":None,"reason":None,
                      "input_sent":False,"input_uncertain":False,"stop_reason":None,"exit_code":None}
-        self.event("start")
+        self.event("start",{"serial":serial,"package":package,"execute":execute,"transport_id":transport_id})
 
     def snapshot(self):
         atomic_json(self.path/"status.json",self.status)
@@ -57,7 +63,7 @@ class Session:
         return (self.path/"STOP").exists()
 
     def frame(self,label,frame):
-        result={"observation":frame.observation.to_dict(),"game_state":frame.state.to_dict()}
+        result={"observation":frame.observation.to_dict(),"game_state":frame.state.to_dict(),"timings_ms":frame.timings}
         if self.save_frames:
             name=f"{self.status['attempted']:06d}-{label}-{frame.observation.observation_id}.png"
             with (self.path/name).open("xb") as file:
@@ -65,8 +71,8 @@ class Session:
             result["frame"]=name
         return result
 
-    def stop(self,reason,stop_reason="stopped",exit_code=0):
-        uncertain=self.status["attempted"]>self.status["confirmed"]
+    def stop(self,reason,stop_reason="stopped",exit_code=0,*,force_uncertain=False):
+        uncertain=force_uncertain or self.status["attempted"]>self.status["confirmed"]
         # Если команда была вызвана, её эффект может быть неизвестен при разрыве ADB.
         sent=True if self.status["submitted"] else None if uncertain else False
         # Даже если пользователь остановил сессию, неопределённый ввод нельзя

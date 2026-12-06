@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+from itertools import count
 import json
 from pathlib import Path
 import tempfile
@@ -17,7 +18,7 @@ import numpy as np
 
 from blockblast_ai_lab.core.config import Settings
 from blockblast_ai_lab.core.contracts import FrameGeometry,Observation
-from blockblast_ai_lab.core.errors import DeviceError
+from blockblast_ai_lab.core.errors import DeviceError,CaptureError
 from blockblast_ai_lab.devices.adb import AdbGateway,Device,parse_foreground,parse_display_size
 from blockblast_ai_lab.agent.controller import LiveFrame,Observer,inspect,run_session
 from blockblast_ai_lab.agent.policy import choose_plan,Policy
@@ -98,8 +99,10 @@ class ReliabilityTests(unittest.TestCase):
         gateway=Mock()
         gateway.foreground_package.return_value="org.example.test"
         png=png_for(s)
+        ticks=count(1)
         def capture(serial):
-            f=live(s,png);return f.observation,f.png
+            f=live(s,png)
+            return replace(f.observation,monotonic_ns=next(ticks)*100_000_000),f.png
         gateway.capture.side_effect=capture
         observer=Observer(gateway,"phone","org.example.test")
         with patch("blockblast_ai_lab.agent.controller.analyze",side_effect=frames):
@@ -115,6 +118,21 @@ class ReliabilityTests(unittest.TestCase):
             self.assertFalse(observer.capture().state.agent_stable)
         gateway.drop.assert_not_called()
 
+    def test_duplicate_timestamp_resets_consensus(self):
+        s=self.weak_tail();png=png_for(s)
+        gateway=Mock();gateway.foreground_package.return_value="org.example.test"
+        ticks=iter([1,2,2,3,4,3])
+        def capture(serial):
+            f=live(s,png)
+            return replace(f.observation,monotonic_ns=next(ticks)*100_000_000),f.png
+        gateway.capture.side_effect=capture
+        observer=Observer(gateway,"phone","org.example.test")
+        with patch("blockblast_ai_lab.agent.controller.analyze",return_value=s):
+            for _ in range(4):self.assertFalse(observer.capture().state.agent_stable)
+            self.assertTrue(observer.capture().state.agent_stable)
+            with self.assertRaises(CaptureError):observer.capture()
+        gateway.drop.assert_not_called()
+
     def test_blocked_inspection_saves_actual_frame(self):
         s=self.weak_tail()
         s=replace(s,current=replace(s.current,confidence=.50))
@@ -122,8 +140,10 @@ class ReliabilityTests(unittest.TestCase):
         gateway.connect.return_value=Device("phone","device",{})
         gateway.foreground_package.return_value="org.example.test"
         png=png_for(s)
+        ticks=count(1)
         def capture(serial):
-            f=live(s,png);return f.observation,f.png
+            f=live(s,png)
+            return replace(f.observation,monotonic_ns=next(ticks)*100_000_000),f.png
         gateway.capture.side_effect=capture
         with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.agent.controller.analyze",return_value=s):
             frame=Path(temp)/"frame.png";overlay=Path(temp)/"overlay.png"
@@ -398,7 +418,7 @@ class PolicyTests(unittest.TestCase):
         from blockblast_ai_lab.learning.model import ModelConfig
         from blockblast_ai_lab.learning.checkpoints import save_generation,run_lock
         from test_vision import circle
-        with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.cli.AdbGateway") as gateway:
+        with tempfile.TemporaryDirectory() as temp,patch("blockblast_ai_lab.cli.AdbGateway") as gateway,patch("blockblast_ai_lab.core.locks.Path.home",return_value=Path(temp)):
             root=Path(temp);run_dir=root/"train";torch.set_num_threads(1)
             t=Trainer(TrainConfig(rollout_steps=8,batch_size=4,epochs=1),ModelConfig(),torch.device("cpu"))
             with run_lock(run_dir):m=save_generation(run_dir,t,None)
@@ -406,11 +426,14 @@ class PolicyTests(unittest.TestCase):
             for x,level in zip([602,682,749,817,884],[4,5,5,5,4]):circle(after,x,345,28,level)
             circle(after,160,1510,68,4)
             pngs=[cv2.imencode(".png",img)[1].tobytes() for img in (before,after)]
-            gw=gateway.return_value;gw.connect.return_value=Device("phone","device",{})
+            gw=gateway.return_value;gw.connect.return_value=Device("phone","device",{"transport_id":"7"})
+            gw.pinned.return_value=gw
             gw.foreground_package.return_value="org.example.test"
+            ticks=count(1)
             def capture(serial):
                 png=pngs[int(gw.drop.call_count>0)]
-                return Observation.create(serial,FrameGeometry(921,2048),len(png),hashlib.sha256(png).hexdigest()),png
+                obs=Observation.create(serial,FrameGeometry(921,2048),len(png),hashlib.sha256(png).hexdigest())
+                return replace(obs,monotonic_ns=next(ticks)*100_000_000),png
             gw.capture.side_effect=capture
             args=["--data-dir",temp,"--json","agent","run","--run-dir",str(run_dir),"--device","cpu","--threads","1","--wait","6","--interval",".1",
                   "--session-dir",str(root/"sessions"),"--package","org.example.test","--execute","--steps","1","--save-frames"]

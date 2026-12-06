@@ -33,12 +33,15 @@ def run_lock(root: Path,*,busy_message="Этот каталог уже заня�
         file.close()
 
 
+def device_root(serial: str) -> Path:
+    identity=hashlib.sha256(serial.encode("utf-8")).hexdigest()
+    return Path.home()/".blockblast-ai-lab"/"device-locks"/identity
+
+
 def device_lock(serial: str):
     """Один serial — одна блокировка независимо от --config/--data-dir.
 
     Пространство имён общее для процессов данного пользователя ОС. Файл
     нельзя удалять во время работы; сама блокировка снимается ядром ОС.
     """
-    root=Path.home()/".blockblast-ai-lab"/"device-locks"
-    identity=hashlib.sha256(serial.encode("utf-8")).hexdigest()
-    return run_lock(root/identity,busy_message="На этом устройстве уже запущена сессия агента.")
+    return run_lock(device_root(serial),busy_message="На этом устройстве уже запущена сессия агента.")

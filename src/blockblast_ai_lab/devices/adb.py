@@ -1,16 +1,18 @@
 """ADB: наблюдение и ограниченный одноразовый ввод в проверенное приложение."""
 from dataclasses import asdict, dataclass
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import re
 import struct
 import subprocess
 import zlib
 from typing import Callable
-from time import monotonic_ns
+from time import monotonic, monotonic_ns
 
 from ..core.config import Settings
 from ..core.contracts import FrameGeometry, Observation
-from ..core.errors import CaptureError, DeviceError
+from ..core.errors import CaptureError, DeviceError, AdbCancelled, AdbDeadline
 from .preference import selected_serial
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -113,16 +115,27 @@ def inspect_png(data: bytes, max_bytes: int) -> FrameGeometry:
 
 
 class AdbGateway:
-    def __init__(self, settings: Settings, runner: Callable = subprocess.run):
+    def __init__(self, settings: Settings, runner: Callable | None = None):
         self.settings = settings
         self._runner = runner
 
-    def _run(self, *args: str) -> bytes:
+    def _run(self, *args: str, cancelled=None, deadline=None) -> bytes:
+        argv=[self.settings.adb_executable,*args]
         try:
-            result = self._runner([self.settings.adb_executable, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=self.settings.adb_timeout_s, check=False)
+            if cancelled is not None and cancelled():raise AdbCancelled("Запрошена остановка ADB.")
+            if deadline is not None and monotonic()>=deadline:raise AdbDeadline("Истёк лимит наблюдения.")
+            timeout=self.settings.adb_timeout_s
+            if deadline is not None:timeout=min(timeout,max(0.,deadline-monotonic()))
+            if self._runner is not None:
+                result=self._runner(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout,check=False)
+            elif cancelled is None and deadline is None:
+                result=subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout,check=False)
+            else:
+                result=run_interruptible(argv,timeout,cancelled,deadline)
         except FileNotFoundError as exc:
             raise DeviceError("ADB не найден. Установите Android Platform Tools или задайте adb.executable.") from exc
         except subprocess.TimeoutExpired as exc:
+            if deadline is not None and monotonic()>=deadline:raise AdbDeadline("Истёк лимит наблюдения.") from exc
             raise DeviceError(f"Таймаут команды ADB ({self.settings.adb_timeout_s:g} с).") from exc
         except OSError as exc:
             raise DeviceError(f"Не удалось запустить ADB: {exc}") from exc
@@ -130,6 +143,9 @@ class AdbGateway:
             message = result.stderr.decode("utf-8", errors="replace").strip()[:500]
             raise DeviceError(f"Ошибка ADB (код {result.returncode}): {message or 'без сообщения'}")
         return result.stdout
+
+    def pinned(self, device: Device, *, execute: bool=False):
+        return PinnedAdbGateway(self,device,execute)
 
     def version(self) -> str:
         output = self._run("version").decode("utf-8", errors="replace").strip()
@@ -149,9 +165,9 @@ class AdbGateway:
 
     def capture(self, serial: str | None = None) -> tuple[Observation, bytes]:
         device = self.connect(serial)
+        started=monotonic_ns();utc=datetime.now(timezone.utc).isoformat()
         data = self._run("-s", device.serial, "exec-out", "screencap", "-p")
-        geometry = inspect_png(data, self.settings.capture_max_bytes)
-        return Observation.create(device.serial, geometry, len(data), hashlib.sha256(data).hexdigest()), data
+        return captured(device.serial,data,self.settings.capture_max_bytes,started,utc)
 
 
     def foreground_package(self, serial: str) -> str:
@@ -221,3 +237,125 @@ def parse_display_size(output):
     if "Physical" not in sizes:raise DeviceError("Не удалось определить размер дисплея.")
     try:return FrameGeometry(*sizes.get("Override",sizes["Physical"]))
     except ValueError as exc:raise DeviceError(str(exc)) from exc
+
+
+def captured(serial,data,limit,started,utc):
+    geometry=inspect_png(data,limit)
+    return Observation.create(serial,geometry,len(data),hashlib.sha256(data).hexdigest(),
+                              started_ns=started,started_at=utc),data
+
+
+def run_interruptible(argv,timeout,cancelled,deadline):
+    """Ограниченный по времени локальный adb-клиент, без повторного ввода.
+
+    communicate сохраняет прочитанные байты при TimeoutExpired, поэтому
+    повторное ожидание не запускает новую команду и не теряет PNG.
+    """
+    end=monotonic()+timeout
+    with subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as process:
+        try:
+            while True:
+                if cancelled is not None and cancelled():
+                    raise AdbCancelled("Запрошена остановка ADB; удалённый эффект может быть неизвестен.")
+                remaining=end-monotonic()
+                if remaining<=0:
+                    if deadline is not None and monotonic()>=deadline:
+                        raise AdbDeadline("Истёк лимит наблюдения.")
+                    raise subprocess.TimeoutExpired(argv,timeout)
+                try:
+                    out,err=process.communicate(timeout=min(.1,remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                # Даже если процесс завершился одновременно со STOP, следующий
+                # шаг проверит его. Для ввода сохраняем факт успешной отправки.
+                return subprocess.CompletedProcess(argv,process.returncode,out,err)
+        except BaseException:
+            if process.poll() is None:process.kill()
+            process.communicate()
+            raise
+
+
+class PinnedAdbGateway:
+    """Повторно используем транспорт adb-server, не доверяем новому USB-подключению.
+
+    Клиентские процессы короткоживущие; -t привязывает их к transport_id,
+    а не к произвольному устройству с тем же serial. Никаких retry ввода.
+    """
+    def __init__(self,gateway,device,execute):
+        self.gateway=gateway;self.settings=gateway.settings;self.device=device
+        self.serial=device.serial;self.cancelled=None;self.deadline=None
+        transport=device.attributes.get("transport_id","")
+        if not re.fullmatch(r"[1-9][0-9]{0,18}",transport):
+            if execute:raise DeviceError("ADB не указал transport_id. Обновите Platform Tools; ввод запрещён.")
+            self.selector=("-s",self.serial);self.transport=None
+        else:self.selector=("-t",transport);self.transport=transport
+        self.execute=execute
+
+    @contextmanager
+    def limit(self,deadline):
+        old=self.deadline;self.deadline=deadline
+        try:yield
+        finally:self.deadline=old
+
+    def _run(self,*args):
+        return self.gateway._run(*self.selector,*args,cancelled=self.cancelled,deadline=self.deadline)
+
+    def _check_serial(self,serial):
+        if serial!=self.serial:raise DeviceError("Попытка сменить устройство внутри сессии.")
+
+    def verify_transport(self):
+        # Одна проверка непосредственно перед вводом, а не devices/get-state
+        # для каждого кадра. При переподключении ID обычно меняется.
+        output=self.gateway._run("devices","-l",cancelled=self.cancelled,deadline=self.deadline)
+        device=select_device(parse_devices(output.decode("utf-8",errors="replace")),self.serial)
+        if self.transport is not None and device.attributes.get("transport_id")!=self.transport:
+            raise DeviceError("Транспорт USB сменился; требуется новый запуск и сверка.")
+        if self._run("get-serialno").decode("utf-8",errors="replace").strip()!=self.serial:
+            raise DeviceError("Транспорт ADB принадлежит другому устройству.")
+
+    def foreground_package(self,serial):
+        self._check_serial(serial)
+        return parse_foreground(self._run("shell","dumpsys","window").decode("utf-8",errors="replace"))
+
+    def capture(self,serial):
+        self._check_serial(serial)
+        start=monotonic_ns();utc=datetime.now(timezone.utc).isoformat()
+        data=self._run("exec-out","screencap","-p")
+        obs,data=captured(serial,data,self.settings.capture_max_bytes,start,utc)
+        return obs,data
+
+    def display_and_focus(self):
+        # Фиксированный скрипт, без данных пользователя. Единый shell-вызов
+        # сокращает окно между проверками, но не делает их атомарными с input.
+        output=self._run("shell","wm size && printf '\\n__BLOCKBLAST_FOCUS__\\n' && dumpsys window").decode("utf-8",errors="replace")
+        parts=output.split("__BLOCKBLAST_FOCUS__")
+        if len(parts)!=2:raise DeviceError("Не удалось совместно проверить дисплей и активное окно.")
+        return parse_display_size(parts[0]),parse_foreground(parts[1])
+
+    def drop(self,observation,package,x,y,*,start=None,max_age_s=5.,cancelled=lambda:False):
+        if not self.execute:raise DeviceError("Транспорт открыт без разрешения ввода.")
+        if not valid_package(package):raise DeviceError("Некорректный пакет приложения.")
+        self._check_serial(observation.serial)
+        geometry=observation.geometry
+        points=[(x,y)]+([start] if start else [])
+        if any(type(px) is not int or type(py) is not int or not 0<=px<geometry.width or not 0<=py<geometry.height for px,py in points):
+            raise DeviceError("Координаты ввода выходят за экран.")
+        began=monotonic_ns()
+        old=self.cancelled;self.cancelled=cancelled
+        try:
+            if not 0<=(began-observation.monotonic_ns)/1e9<=max_age_s:
+                raise DeviceError("Кадр устарел; ввод запрещён.")
+            with self.limit(observation.monotonic_ns/1e9+max_age_s):
+                self.verify_transport()
+                size,active=self.display_and_focus()
+            if size!=geometry:raise DeviceError("Размер дисплея отличается от кадра; ввод запрещён.")
+            if active!=package:raise DeviceError("Активное приложение сменилось; ввод запрещён.")
+            before=monotonic_ns()
+            age=(before-observation.monotonic_ns)/1e9
+            if not 0<=age<=max_age_s:raise DeviceError("Кадр устарел; ввод запрещён.")
+            if cancelled():raise AdbCancelled("Запрошена остановка; ввод запрещён.")
+            if start is None:self._run("shell","input","touchscreen","tap",str(x),str(y))
+            else:self._run("shell","input","touchscreen","swipe",str(start[0]),str(start[1]),str(x),str(y),"220")
+            return {"preflight":(before-began)/1e6,"frame_age_at_input":age*1000,
+                    "input":(monotonic_ns()-before)/1e6}
+        finally:self.cancelled=old
