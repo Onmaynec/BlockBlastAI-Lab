@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
 
 from blockblast_ai_lab.core.config import Settings
 from blockblast_ai_lab.core.contracts import FrameGeometry,Observation
@@ -32,17 +32,15 @@ class TransportTests(unittest.TestCase):
         return Observation.create("phone",FrameGeometry(2,1),100,"a")
 
     def test_capture_uses_same_transport_and_start_timestamp(self):
-        def slow(argv,**kwargs):
-            if argv[-1]=="window":return completed(FOCUS)
-            time.sleep(.025)
-            return completed(png_fixture())
-        self.runner.side_effect=slow
+        self.runner.side_effect=[completed(FOCUS),completed(png_fixture())]
         self.assertEqual(self.pinned.foreground_package("phone"),"org.example.test")
-        before=time.monotonic_ns()
-        obs,png=self.pinned.capture("phone")
-        self.assertGreaterEqual(obs.monotonic_ns,before)
-        self.assertGreaterEqual(obs.capture_duration_ms,20.)
-        self.assertGreaterEqual((time.monotonic_ns()-obs.monotonic_ns)/1e6,20.)
+        # Детерминированные отметки времени: разрешение таймера Windows
+        # не должно влиять на проверку именно начала (а не конца) захвата.
+        began=1_000_000_000
+        with patch("blockblast_ai_lab.devices.adb.monotonic_ns",return_value=began),patch("blockblast_ai_lab.core.contracts.monotonic_ns",return_value=began+25_000_000):
+            obs,png=self.pinned.capture("phone")
+        self.assertEqual(obs.monotonic_ns,began)
+        self.assertEqual(obs.capture_duration_ms,25.)
         self.assertEqual(self.calls(),[["adb","-t","7","shell","dumpsys","window"],["adb","-t","7","exec-out","screencap","-p"]])
         self.assertEqual(png,png_fixture())
 
@@ -88,14 +86,13 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(DeviceError,"устарел"):
             self.pinned.drop(replace(self.obs(),monotonic_ns=time.monotonic_ns()-6_000_000_000),"org.example.test",0,0)
         self.runner.assert_not_called()
-        def slow(argv,**kwargs):
-            if argv[-1]=="-p":
-                time.sleep(.03);return completed(png_fixture())
-            return completed(DEVICE_LIST)
-        self.runner.side_effect=slow
-        obs,_=self.pinned.capture("phone")
-        with self.assertRaisesRegex(DeviceError,"устарел"):
-            self.pinned.drop(obs,"org.example.test",0,0,max_age_s=.01)
+        self.runner.return_value=completed(png_fixture())
+        began=1_000_000_000
+        with patch("blockblast_ai_lab.devices.adb.monotonic_ns",return_value=began),patch("blockblast_ai_lab.core.contracts.monotonic_ns",return_value=began+30_000_000):
+            obs,_=self.pinned.capture("phone")
+        with patch("blockblast_ai_lab.devices.adb.monotonic_ns",return_value=began+30_000_000):
+            with self.assertRaisesRegex(DeviceError,"устарел"):
+                self.pinned.drop(obs,"org.example.test",0,0,max_age_s=.01)
 
     def test_missing_transport_id_denies_execute(self):
         for value in ("","-1","1;input","0"):
