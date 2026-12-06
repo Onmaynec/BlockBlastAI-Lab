@@ -8,7 +8,28 @@ class UnsafeState(ValueError):
     """Нет достаточных наблюдений для очередного действия."""
 
 
-SOFT_WARNINGS={"Есть объекты с низкой оценкой уверенности.","Есть объекты неизвестного уровня."}
+class ObservationTimeout(UnsafeState):
+    """Истёк лимит ожидания наблюдения."""
+
+
+class UnknownScreen(UnsafeState):
+    """Экран не подтверждён как игровой."""
+
+
+class ContradictoryTransition(UnsafeState):
+    """Наблюдаемый переход невозможен по принятым правилам."""
+
+
+class StopRequested(UnsafeState):
+    """Пользователь остановил сессию."""
+
+
+class DiskLimit(UnsafeState):
+    """Достигнут лимит хранения."""
+
+
+SOFT_WARNINGS={"Есть объекты с низкой оценкой уверенности.","Есть объекты неизвестного уровня.",
+               "Рекорд не удалось надёжно прочитать."}
 
 
 def fruit_geometry(f,state,w):
@@ -75,8 +96,7 @@ def frame_checks(state,min_confidence=.60):
         raise UnsafeState("Неожиданная геометрия поля.")
     if type(state.score) is not int or state.score<0 or state.score_confidence is None or not math.isfinite(state.score_confidence) or state.score_confidence<.67:
         raise UnsafeState("Счёт не подтверждён.")
-    if type(state.record) is not int or state.record<0 or state.record_confidence is None or not math.isfinite(state.record_confidence) or state.record_confidence<.67:
-        raise UnsafeState("Рекорд не подтверждён.")
+    # Рекорд — справочный показатель, не вход политики и не доказательство перехода.
     if state.current is None or not 1<=len(state.next_queue)<=5 or len(state.fruits)>80:
         raise UnsafeState("Текущий фрукт, очередь или поле не подтверждены.")
     c=state.current
@@ -133,7 +153,7 @@ def close_fruit(a,b,tolerance):
 
 
 def same_position(a,b,min_confidence=.60,*,first_only=False):
-    if a.board!=b.board or (a.width,a.height)!=(b.width,b.height) or a.score!=b.score or a.record!=b.record or a.current is None or b.current is None:
+    if a.board!=b.board or (a.width,a.height)!=(b.width,b.height) or a.score!=b.score or a.current is None or b.current is None:
         return False
     # Для уже рассчитанного плана новый кадр должен подтвердить весь использованный префикс.
     aq=tuple(f.level for f in trusted_queue(a,min_confidence));bq=tuple(f.level for f in trusted_queue(b,min_confidence))
@@ -149,6 +169,27 @@ def same_position(a,b,min_confidence=.60,*,first_only=False):
     return True
 
 
+def merge_count(before_ranks,after_ranks,dropped_rank):
+    """Количество допустимых попарных слияний или None для невозможного перехода.
+
+    Это необходимое условие, а не физическая симуляция траектории. Исчезновение
+    максимального ранга не разрешаем, пока это правило не принято на телефоне.
+    """
+    if type(dropped_rank) is not int or not 1<=dropped_rank<=11:
+        return None
+    if any(type(rank) is not int or not 1<=rank<=11 for rank in (*before_ranks,*after_ranks)):
+        return None
+    carry=0;total=0
+    for rank in range(1,12):
+        available=before_ranks[rank]+int(rank==dropped_rank)+carry
+        used=available-after_ranks[rank]
+        if used<0 or used%2 or rank==11 and used:
+            return None
+        carry=used//2
+        total+=carry
+    return total
+
+
 def outcome(before,after,min_confidence=.60):
     """confirmed только при непротиворечивом изменении поля и текущего ранга."""
     if before.board!=after.board or (before.width,before.height)!=(after.width,after.height):
@@ -159,10 +200,16 @@ def outcome(before,after,min_confidence=.60):
     if not changed:return "pending"
     bq=trusted_queue(before,min_confidence);aq=trusted_queue(after,min_confidence)
     if not bq or after.current.level!=bq[0].level:return "contradiction"
-    mass=lambda ranks:sum((1<<(rank-1))*count for rank,count in ranks.items())
-    if mass(after_ranks)-mass(before_ranks)!=(1<<(before.current.level-1)):
+    # Одной сохранённой массы недостаточно: запрещено дробление высокого
+    # ранга в младшие, а слияния могут происходить только попарно вверх.
+    merges=merge_count(before_ranks,after_ranks,before.current.level)
+    if merges is None:
         return "contradiction"
     n=min(len(bq)-1,len(aq))
     if n and [f.level for f in bq[1:1+n]] != [f.level for f in aq[:n]]:
         return "contradiction"
+    # Формула счёта внешней игры ещё не принята; точное значение не угадываем.
+    # При слиянии требуется хотя бы наблюдаемое увеличение счёта.
+    if merges and after.score==before.score:
+        return "pending"
     return "confirmed"

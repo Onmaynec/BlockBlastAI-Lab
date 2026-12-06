@@ -271,10 +271,11 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             print(f"Предупреждение: журнал недоступен: {exc}", file=sys.stderr)
         result = dispatch(args, settings, AdbGateway(settings))
+        code=result["exit_code"] if args.command=="agent" and args.agent_command=="run" else 0
         if journal:
-            journal.record("cli", "info", "Команда завершена", {"command": args.command, "result": result})
+            journal.record("cli", "warning" if code else "info", "Команда завершена", {"command": args.command, "result": result, "code": code})
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else render_human(args.command, result))
-        return 0
+        return code
     except (LabError, ValueError, OSError) as exc:
         code = exc.exit_code if isinstance(exc, LabError) else 2 if isinstance(exc, ValueError) else 1
         if journal:
