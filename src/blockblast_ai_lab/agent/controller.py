@@ -225,7 +225,9 @@ def run_session(gateway,serial,package,policy,classifier,root,execute,steps,time
         raise ValueError("Некорректные лимиты агента.")
     if isinstance(gateway,PinnedAdbGateway) and execute and recovery is None:
         raise RecoveryRequired("Для реального ввода обязателен барьер восстановления.")
-    session=Session(root,serial,package,policy.identity,execute,save_frames,
+    from ..experience.registry import capture_provenance
+    provenance=capture_provenance(classifier,min_confidence,isinstance(gateway,PinnedAdbGateway))
+    session=Session(root,serial,package,policy.identity,execute,save_frames,provenance=provenance,
                     transport_id=gateway.transport if isinstance(gateway,PinnedAdbGateway) else None)
     print(f"Сессия: {session.path.resolve()}",file=sys.stderr,flush=True)
     if policy.warning:print("Предупреждение: "+policy.warning,file=sys.stderr,flush=True)

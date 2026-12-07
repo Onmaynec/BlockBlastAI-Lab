@@ -31,6 +31,8 @@ def protocol(root,args=None,trainer=None):
         any(type(v) is not int for v in p.values()) or not 1<=p["episodes"]<=30
         or not 1<=p["turns"]<=300 or not 0<=p["seed"]<=2**63-p["episodes"]):
         raise ValueError("Некорректный протокол валидации.")
+    from .final_test import check_selection
+    check_selection(root,p)
     if trainer is not None:validate_protocol(trainer,p["seed"],p["episodes"],p["turns"],future_episodes=trainer.config.rollout_steps)
     if args is not None and not path.exists():_json(path,p)
     return p
@@ -119,6 +121,8 @@ def run(args,device):
                 record_validation(root,trainer,m,p)
                 while args.updates==0 or completed<args.updates:
                     if stopped:=bound():reason=stopped;break
+                    from .final_test import check_training
+                    check_training(root,trainer,future_episodes=trainer.config.rollout_steps)
                     validate_protocol(trainer,p["seed"],p["episodes"],p["turns"],future_episodes=trainer.config.rollout_steps)
                     metrics,experience=trainer.ppo()
                     m=save_generation(root,trainer,experience,m["generation"])

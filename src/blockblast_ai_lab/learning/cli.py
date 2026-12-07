@@ -33,6 +33,14 @@ def add_parser(commands):
     evaluate.add_argument("--episodes",type=int,default=5)
     evaluate.add_argument("--turns",type=int,default=80)
     evaluate.add_argument("--output",type=Path)
+    test=sub.add_parser("test",help="Закрепить независимый финальный тест одного замороженного поколения.")
+    test.add_argument("--run-dir",type=Path,required=True)
+    test.add_argument("--generation",type=int,required=True)
+    test.add_argument("--device",choices=("auto","cpu","cuda"),default="cpu")
+    test.add_argument("--threads",type=int,default=2)
+    test.add_argument("--seed",type=int,default=2000000000)
+    test.add_argument("--episodes",type=int,default=15)
+    test.add_argument("--turns",type=int,default=80)
     loop=sub.add_parser("loop",help="Непрерывное PPO с оценкой, архивированием и лимитами.")
     loop.add_argument("--run-dir",type=Path,required=True)
     loop.add_argument("--device",choices=("auto","cpu","cuda"),default="auto")
@@ -83,13 +91,22 @@ def dispatch(args):
     if args.learn_command=="loop":
         from .lab import run
         return run(args,device)
+    if args.learn_command=="test":
+        from .final_test import final_test
+        with run_lock(args.run_dir):
+            manifest,state=load_checkpoint(args.run_dir,args.generation)
+            return final_test(args.run_dir,Trainer.restore(state,device),manifest,
+                              {k:getattr(args,k) for k in ("seed","episodes","turns")})
     if args.learn_command=="evaluate":
         from .evaluation import evaluate
         from ..sim.experiments import write_json
         if args.output and args.output.exists():raise ValueError("Файл отчёта уже существует.")
-        manifest,state=load_checkpoint(args.run_dir,args.generation)
-        trainer=Trainer.restore(state,device)
-        result=evaluate(trainer,args.seed,args.episodes,args.turns)
+        with run_lock(args.run_dir):
+            manifest,state=load_checkpoint(args.run_dir,args.generation)
+            trainer=Trainer.restore(state,device)
+            from .final_test import record_exploratory
+            record_exploratory(args.run_dir,trainer,{k:getattr(args,k) for k in ("seed","episodes","turns")})
+            result=evaluate(trainer,args.seed,args.episodes,args.turns)
         result["generation"]=manifest["generation"];result["device"]=str(device)
         if args.output:write_json(args.output,result);result["output"]=str(args.output)
         return result
@@ -127,10 +144,13 @@ def dispatch(args):
                 validate_protocol(trainer,p["seed"],p["episodes"],p["turns"],future_episodes=future_episodes,future_bc=future_bc)
         else:
             def check(**kwargs):pass
+        from .final_test import check_training
         if bc:
+            check_training(args.run_dir,trainer,future_bc=bc)
             check(future_bc=bc)
             commit(*trainer.behavior_clone(bc,args.bc_epochs))
         for _ in range(args.updates):
+            check_training(args.run_dir,trainer,future_episodes=trainer.config.rollout_steps)
             check(future_episodes=trainer.config.rollout_steps)
             commit(*trainer.ppo())
         return {"manifest":manifest,"run_dir":str(args.run_dir),"device":str(device),"gpu":torch.cuda.get_device_name(0) if device.type=="cuda" else None,"input_sent":False}

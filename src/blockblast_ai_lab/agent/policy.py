@@ -28,7 +28,7 @@ class Policy:
         self.model.eval()
         if any(not bool(torch.isfinite(p).all()) for p in self.model.parameters()):raise ValueError("Неконечные веса модели.")
         self.torch=torch;self.device=device;self.warning=warning
-        self.identity={"generation":manifest["generation"],"sha256":manifest["sha256"],"device":str(device)}
+        self.identity={"generation":manifest["generation"],"sha256":manifest["sha256"],"device":str(device),"action_bins":self.model.config.action_bins}
 
     def plan(self,state,turn,min_confidence,gesture):
         obs=to_policy_observation(state,turn,min_confidence)

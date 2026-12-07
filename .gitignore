@@ -38,3 +38,10 @@ validation-*.json
 
 /agent-data/
 /session-*/
+
+/experience-data/
+/review.json
+test-protocol.json
+final-test.json
+inherited-tests.json
+exploratory-evaluations/

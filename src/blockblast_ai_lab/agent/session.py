@@ -35,16 +35,16 @@ def atomic_json(path,value):
 
 
 class Session:
-    def __init__(self,root,serial,package,identity,execute,save_frames,*,transport_id=None):
+    def __init__(self,root,serial,package,identity,execute,save_frames,*,transport_id=None,provenance=None):
         root.mkdir(parents=True,exist_ok=True)
         self.path=root/("session-"+datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")+"-"+uuid4().hex[:8])
         self.path.mkdir()
         self.save_frames=save_frames
         self.status={"schema_version":1,"session":str(self.path.resolve()),"serial":serial,"package":package,
-                     "model":identity,"execute":execute,"transport_id":transport_id,"started_at":now(),"phase":"starting",
+                     "model":identity,"provenance":provenance,"execute":execute,"transport_id":transport_id,"started_at":now(),"phase":"starting",
                      "attempted":0,"submitted":0,"confirmed":0,"score":None,"plan":None,"reason":None,
                      "input_sent":False,"input_uncertain":False,"stop_reason":None,"exit_code":None}
-        self.event("start",{"serial":serial,"package":package,"execute":execute,"transport_id":transport_id})
+        self.event("start",{"serial":serial,"package":package,"execute":execute,"transport_id":transport_id,"model":identity,"provenance":provenance})
 
     def snapshot(self):
         atomic_json(self.path/"status.json",self.status)
