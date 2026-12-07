@@ -87,10 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_learn_parser(commands)
     from .agent.cli import add_parser as add_agent_parser
     add_agent_parser(commands)
+    from .experience.cli import add_parser as add_experience_parser
+    add_experience_parser(commands)
     return parser
 
 
 def dispatch(args: argparse.Namespace, settings, gateway: AdbGateway) -> dict:
+    if args.command == "experience":
+        from .experience.cli import dispatch as dispatch_experience
+        return dispatch_experience(args)
     if args.command == "agent":
         from .agent.cli import dispatch as dispatch_agent
         return dispatch_agent(args,settings,gateway)
@@ -212,6 +217,9 @@ def render_state(state):
 
 
 def render_human(command: str, result: dict) -> str:
+    if command == "experience":
+        from .experience.cli import render
+        return render(result)
     if command == "agent":
         from .agent.cli import render
         return render(result)
